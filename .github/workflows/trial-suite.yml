@@ -1,0 +1,76 @@
+# Builds Pocket ID from the pushed commit, runs its browser tests against it in one job, and
+# uploads the evidence the failure analyser reads. The setup is SQLite with files on disk.
+name: Trial suite
+
+on:
+    push:
+        branches: [trial]
+
+permissions:
+    contents: read
+
+jobs:
+    suite:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - uses: voidzero-dev/setup-vp@cab1ab9eaff52d4857875f4f2c016e36af8f2c76 # v1.22.0
+              with:
+                  node-version-file: .node-version
+                  run-install: false
+
+            - name: Install dependencies
+              run: vp -C packages/tests install --frozen-lockfile
+
+            - name: Install Chromium
+              run: vp -C packages/tests exec playwright install --with-deps chromium
+
+            - name: Start the app
+              working-directory: packages/tests/setup
+              run: |
+                  printf 'FILE_BACKEND=filesystem\nFRANCIS_VERSION=%s\n' "$(./francis-version.sh)" > .env
+                  docker compose up -d --build
+
+            # The first test calls the app at once. Older versions answer on http, newer ones on https.
+            - name: Wait for the app
+              timeout-minutes: 3
+              run: |
+                  until curl -fsk -o /dev/null https://localhost:1511/healthz ||
+                      curl -fs -o /dev/null http://localhost:1511/healthz; do
+                      sleep 1
+                  done
+
+            - name: Run Playwright tests
+              working-directory: packages/tests
+              env:
+                  PLAYWRIGHT_JSON_OUTPUT_FILE: json-report/results.json
+                  PLAYWRIGHT_HTML_OUTPUT_DIR: playwright-report
+                  PLAYWRIGHT_HTML_OPEN: never
+                  SCIM_SERVICE_PROVIDER_URL: http://localhost:18123/v2
+                  SCIM_SERVICE_PROVIDER_URL_INTERNAL: http://scim-test-server:8080/v2
+              run: vp exec playwright test --reporter=line,json,html --output test-results
+
+            # The app's own lines have no year or time zone, so Docker adds a full time to each.
+            - name: Save the app log
+              if: ${{ !cancelled() }}
+              working-directory: packages/tests/setup
+              run: |
+                  mkdir -p ../app-logs
+                  docker compose logs --no-color --timestamps pocket-id > ../app-logs/pocket-id.log
+
+            - name: Upload evidence
+              if: ${{ !cancelled() }}
+              uses: s-petrov8/why-is-my-test-red/.github/actions/upload-evidence@v0.2.0
+              with:
+                  app-repo: ${{ github.server_url }}/${{ github.repository }}
+                  app-ref: ${{ github.ref_name }}
+                  app-sha: ${{ github.sha }}
+                  run: 1
+                  json-report: packages/tests/json-report/results.json
+                  html-report: packages/tests/playwright-report
+                  test-results: packages/tests/test-results
+                  app-logs: packages/tests/app-logs

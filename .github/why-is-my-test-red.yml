@@ -1,0 +1,19 @@
+# Tells the failure analyser where this project's builds, tests and app logs are.
+# The analyser reads this file at the failing build's test commit.
+
+# The workflow file, under .github/workflows/, whose runs are the builds.
+test_workflow: trial-suite.yml
+
+# Each run of a build uploads one artifact named this prefix and the run number.
+artifact_prefix: evidence-run-
+
+# The files that make up the test code, as git pathspecs from the repo root.
+test_paths:
+    - packages/tests/**
+    - .github/workflows/trial-suite.yml
+    - .github/why-is-my-test-red.yml
+
+# The application logs in each artifact, with what each one holds.
+logs:
+    - path: app-logs/pocket-id.log
+      about: Pocket ID's own log, one line per request or event, with the time Docker saved it
