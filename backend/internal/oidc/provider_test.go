@@ -17,10 +17,12 @@ import (
 	"time"
 
 	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/pocket-id/fosite"
 	fositeoauth2 "github.com/pocket-id/fosite/handler/oauth2"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
+	jwkutils "github.com/pocket-id/pocket-id/backend/internal/utils/jwk"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 	"github.com/stretchr/testify/require"
 )
@@ -29,16 +31,25 @@ type testTokenSigner struct {
 	key *ecdsa.PrivateKey
 }
 
-func (s testTokenSigner) GetPrivateKey() any {
-	return s.key
+func (s testTokenSigner) GetPrivateKey() jwk.Key {
+	return testSigningKey(s.key, jwa.ES256())
 }
 
 func (s testTokenSigner) GetKeyAlg() (jwa.KeyAlgorithm, error) {
 	return jwa.ES256(), nil
 }
 
-func (s testTokenSigner) GetKeyID() (string, bool) {
-	return "test-key-id", true
+// testSigningKey wraps a raw test key in a JSON Web Key like the one the instance stores, which names its algorithm, key ID and usage
+func testSigningKey(rawKey any, alg jwa.KeyAlgorithm) jwk.Key {
+	key, err := jwkutils.ImportRawKey(rawKey, alg.String(), "")
+	if err != nil {
+		panic(err)
+	}
+	err = key.Set(jwk.KeyIDKey, "test-key-id")
+	if err != nil {
+		panic(err)
+	}
+	return key
 }
 
 func TestDeriveGlobalSecretUsesStableValue(t *testing.T) {
@@ -72,7 +83,7 @@ func TestProviderIssuesJWTAccessTokens(t *testing.T) {
 
 	request := fosite.NewAccessRequest(session)
 	request.ID = "test-request"
-	request.Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: "test-client"}}}
+	request.Client = Client{Client: model.Client{Base: model.Base{ID: "test-client"}}}
 	request.GrantTypes = fosite.Arguments{string(fosite.GrantTypeClientCredentials)}
 	request.RequestedScope = fosite.Arguments{"read:orders"}
 	request.GrantedScope = fosite.Arguments{"read:orders"}
@@ -134,7 +145,7 @@ func TestProviderInsecureCallbackURLCompatibility(t *testing.T) {
 			db := testutils.NewDatabaseForTest(t)
 			signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			require.NoError(t, err)
-			require.NoError(t, db.Create(&model.OidcClient{
+			require.NoError(t, db.Create(&model.Client{
 				Base:         model.Base{ID: "test-client"},
 				Name:         "Test Client",
 				CallbackURLs: datatype.StringList{"http://client.example.com/callback"},
@@ -172,7 +183,7 @@ func TestProviderAcceptsWildcardRedirectURI(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://*.example.com/callback"},
@@ -205,7 +216,7 @@ func TestProviderAcceptsPushedAuthorizationWildcardRedirectURI(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://*.example.com/callback"},
@@ -239,7 +250,7 @@ func TestProviderRejectsUnmatchedWildcardRedirectURI(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://*.example.com/callback"},
@@ -280,7 +291,7 @@ func TestProviderAcceptsUnsignedRequestObject(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://client.example.com/callback"},
@@ -322,7 +333,7 @@ func TestProviderRejectsSignedRequestObject(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://client.example.com/callback"},
@@ -375,9 +386,15 @@ type algTestSigner struct {
 	alg jwa.KeyAlgorithm
 }
 
-func (s algTestSigner) GetPrivateKey() any                   { return s.key }
+// GetPrivateKey returns nil when the signer has no key, for the tests that only read its algorithm
+func (s algTestSigner) GetPrivateKey() jwk.Key {
+	if s.key == nil {
+		return nil
+	}
+	return testSigningKey(s.key, s.alg)
+}
+
 func (s algTestSigner) GetKeyAlg() (jwa.KeyAlgorithm, error) { return s.alg, nil }
-func (s algTestSigner) GetKeyID() (string, bool)             { return "test-key-id", true }
 
 // TestProviderIssuesAndValidatesTokensForSupportedAlgorithms guards against the
 // regression where fosite's DefaultSigner derived the JWT algorithm from the Go key type
@@ -403,7 +420,7 @@ func TestProviderIssuesAndValidatesTokensForSupportedAlgorithms(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := testutils.NewDatabaseForTest(t)
-			require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: "test-client"}, Name: "Test Client"}).Error)
+			require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: "test-client"}, Name: "Test Client"}).Error)
 
 			// #nosec G101
 			provider, err := newProvider(NewStore(db, nil), nil, algTestSigner{key: tc.gen(t), alg: tc.alg}, Config{
@@ -419,7 +436,7 @@ func TestProviderIssuesAndValidatesTokensForSupportedAlgorithms(t *testing.T) {
 
 			request := fosite.NewAccessRequest(session)
 			request.ID = "test-request-" + tc.name
-			request.Client = Client{OidcClient: model.OidcClient{Base: model.Base{ID: "test-client"}}}
+			request.Client = Client{Client: model.Client{Base: model.Base{ID: "test-client"}}}
 			request.GrantTypes = fosite.Arguments{string(fosite.GrantTypeClientCredentials)}
 			request.RequestedScope = fosite.Arguments{"openid"}
 			request.GrantedScope = fosite.Arguments{"openid"}
@@ -470,7 +487,7 @@ func TestProviderIgnoresUnknownScopes(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	signerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
-	require.NoError(t, db.Create(&model.OidcClient{
+	require.NoError(t, db.Create(&model.Client{
 		Base:         model.Base{ID: "test-client"},
 		Name:         "Test Client",
 		CallbackURLs: datatype.StringList{"https://app.example.com/callback"},

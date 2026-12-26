@@ -35,6 +35,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/emailverification"
+	"github.com/pocket-id/pocket-id/backend/internal/internaltoken"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/oidc"
@@ -53,20 +54,15 @@ type LdapSyncer interface {
 	SyncAll(ctx context.Context, dbConfig *appconfig.AppConfigModel) error
 }
 
-// BrowserKeyReloader reloads the key that signs known-browser cookies
-type BrowserKeyReloader interface {
-	ReloadBrowserKey(ctx context.Context, instanceID string) error
-}
-
 type Service struct {
-	db               *gorm.DB
-	actors           francishost.Host
-	signingKey       *signingkey.Key
-	browserKey       BrowserKeyReloader
-	appConfigService *appconfig.AppConfigService
-	ldapSyncer       LdapSyncer
-	fileStorage      storage.FileStorage
-	externalIdPKey   jwk.Key
+	db                *gorm.DB
+	actors            francishost.Host
+	signingKey        *signingkey.Key
+	internalTokenKeys *internaltoken.Keys
+	appConfigService  *appconfig.AppConfigService
+	ldapSyncer        LdapSyncer
+	fileStorage       storage.FileStorage
+	externalIdPKey    jwk.Key
 
 	// resetID is the reset this replica loaded its keys for, guarded by resetMu
 	resetMu sync.Mutex
@@ -119,20 +115,20 @@ func (s *Service) initExternalIdP() error {
 }
 
 // seededClientCredentials returns credentials holding a single client secret with the given value, which E2E tests use to authenticate as the client
-func seededClientCredentials(secretID string, value string) model.OidcClientCredentials {
-	return model.OidcClientCredentials{
+func seededClientCredentials(secretID string, value string) model.ClientCredentials {
+	return model.ClientCredentials{
 		Secrets: seededClientSecrets(secretID, value),
 	}
 }
 
 // seededClientSecrets returns a single never-expiring client secret with the given value
-func seededClientSecrets(secretID string, value string) []model.OidcClientSecret {
-	return []model.OidcClientSecret{
+func seededClientSecrets(secretID string, value string) []model.ClientSecret {
+	return []model.ClientSecret{
 		{
 			ID:        secretID,
-			Algorithm: model.OidcClientSecretHashSHA256,
+			Algorithm: model.ClientSecretHashSHA256,
 			Hash:      utils.CreateSha256Hash(value),
-			Prefix:    value[:model.OidcClientSecretPrefixLength],
+			Prefix:    value[:model.ClientSecretPrefixLength],
 			CreatedAt: datatype.DateTime(time.Now()),
 		},
 	}
@@ -219,7 +215,7 @@ func (s *Service) SeedDatabase(baseURL string) error {
 			return err
 		}
 
-		oidcClients := []model.OidcClient{
+		clients := []model.Client{
 			{
 				Base: model.Base{
 					ID: "3654a746-35d4-4321-ac61-0bdcff2b4055",
@@ -272,9 +268,9 @@ func (s *Service) SeedDatabase(baseURL string) error {
 				CallbackURLs:      datatype.StringList{"http://federated.localhost/auth/callback"},
 				CreatedByID:       new(users[1].ID),
 				AllowedUserGroups: []model.UserGroup{},
-				Credentials: model.OidcClientCredentials{
+				Credentials: model.ClientCredentials{
 					Secrets: seededClientSecrets("2f1b8f1a-1d3e-4f0c-9c1a-000000000004", "PYjrE9u4v9GVqXKi52eur0eb2Ci4kc0x"),
-					FederatedIdentities: []model.OidcClientFederatedIdentity{
+					FederatedIdentities: []model.ClientFederatedIdentity{
 						{
 							Issuer:   "https://external-idp.local",
 							Audience: "api://PocketID",
@@ -319,7 +315,7 @@ func (s *Service) SeedDatabase(baseURL string) error {
 				SkipConsent: true,
 			},
 		}
-		for _, client := range oidcClients {
+		for _, client := range clients {
 			if err := tx.Create(&client).Error; err != nil {
 				return err
 			}
@@ -333,7 +329,7 @@ func (s *Service) SeedDatabase(baseURL string) error {
 			Kind:                 "access_token",
 			Key:                  "cross-database-test-session",
 			RequestID:            "cross-database-test-request",
-			ClientID:             oidcClients[0].ID,
+			ClientID:             clients[0].ID,
 			AccessTokenSignature: "",
 			Active:               true,
 			RequestData:          `{"client_id":"3654a746-35d4-4321-ac61-0bdcff2b4055","session":{"subject":"f4b89dc2-62fb-46bf-9f5f-c34f4eafe93e","id_token_claims":{"jti":"cross-database-test-id-token-jti"}}}`,
@@ -357,11 +353,11 @@ func (s *Service) SeedDatabase(baseURL string) error {
 				ID: "aaf5dd23-cd1f-4748-a2aa-baa6af94d800",
 			},
 			Scopes:          datatype.StringList{"openid"},
-			ClientID:        oidcClients[0].ID,
+			ClientID:        clients[0].ID,
 			ConsentRequired: true,
 			RequestedAt:     farFuture,
 			Parameters: oidc.InteractionSessionParameters{
-				"client_id": oidcClients[0].ID,
+				"client_id": clients[0].ID,
 			},
 		}
 		if err := tx.Create(&interactionSession).Error; err != nil {
@@ -380,29 +376,29 @@ func (s *Service) SeedDatabase(baseURL string) error {
 			return err
 		}
 
-		userAuthorizedClients := []model.UserAuthorizedOidcClient{
+		userAuthorizedClients := []model.UserAuthorizedClient{
 			{
 				Scope:      datatype.StringList{"openid", "profile", "email"},
 				UserID:     users[0].ID,
-				ClientID:   oidcClients[0].ID,
+				ClientID:   clients[0].ID,
 				LastUsedAt: datatype.DateTime(time.Date(2025, 8, 1, 13, 0, 0, 0, time.UTC)),
 			},
 			{
 				Scope:      datatype.StringList{"openid", "profile", "email"},
 				UserID:     users[0].ID,
-				ClientID:   oidcClients[2].ID,
+				ClientID:   clients[2].ID,
 				LastUsedAt: datatype.DateTime(time.Date(2025, 8, 10, 14, 0, 0, 0, time.UTC)),
 			},
 			{
 				Scope:      datatype.StringList{"openid", "profile", "email"},
 				UserID:     users[1].ID,
-				ClientID:   oidcClients[3].ID,
+				ClientID:   clients[3].ID,
 				LastUsedAt: datatype.DateTime(time.Date(2025, 8, 12, 12, 0, 0, 0, time.UTC)),
 			},
 			{
 				Scope:      datatype.StringList{"openid", "profile", "email"},
 				UserID:     users[0].ID,
-				ClientID:   oidcClients[5].ID,
+				ClientID:   clients[5].ID,
 				LastUsedAt: datatype.DateTime(time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)),
 			},
 		}
@@ -452,16 +448,16 @@ func (s *Service) SeedDatabase(baseURL string) error {
 		}
 
 		// Immich may reach the Orders API for both subject types, which is what the permission grants below build on
-		allowedAPIs := []api.OidcClientAllowedAPI{
+		allowedAPIs := []api.ClientAllowedAPI{
 			{
-				OidcClientID: oidcClients[1].ID,
-				APIID:        ordersAPI.ID,
-				SubjectType:  oidc.SubjectTypeUser,
+				ClientID:    clients[1].ID,
+				APIID:       ordersAPI.ID,
+				SubjectType: oidc.SubjectTypeUser,
 			},
 			{
-				OidcClientID: oidcClients[1].ID,
-				APIID:        ordersAPI.ID,
-				SubjectType:  oidc.SubjectTypeClient,
+				ClientID:    clients[1].ID,
+				APIID:       ordersAPI.ID,
+				SubjectType: oidc.SubjectTypeClient,
 			},
 		}
 		for _, allowed := range allowedAPIs {
@@ -471,14 +467,14 @@ func (s *Service) SeedDatabase(baseURL string) error {
 		}
 
 		// Immich is allowed to request read:orders on behalf of users and to obtain write:orders for itself via the client credentials grant
-		allowedAPIPermissions := []api.OidcClientAllowedAPIPermission{
+		allowedAPIPermissions := []api.ClientAllowedAPIPermission{
 			{
-				OidcClientID:    oidcClients[1].ID,
+				ClientID:        clients[1].ID,
 				APIPermissionID: apiPermissions[0].ID,
 				SubjectType:     oidc.SubjectTypeUser,
 			},
 			{
-				OidcClientID:    oidcClients[1].ID,
+				ClientID:        clients[1].ID,
 				APIPermissionID: apiPermissions[1].ID,
 				SubjectType:     oidc.SubjectTypeClient,
 			},
@@ -838,7 +834,7 @@ func (s *Service) reloadKeys(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.browserKey.ReloadBrowserKey(ctx, testInstanceID)
+	return s.internalTokenKeys.Reload(ctx, testInstanceID)
 }
 
 // ReloadKeysAfterReset loads the keys of the last reset if another replica handled it, since each replica keeps its keys in memory
@@ -974,8 +970,8 @@ func (s *Service) SignAccessToken(ctx context.Context, userID, clientID string, 
 		AccessTokenLifespan: accessTokenDuration,
 		AccessTokenIssuer:   common.EnvConfig.AppURL,
 	}
-	keyGetter := func(context.Context) (interface{}, error) {
-		return oidc.SigningKeyFromSigner(s.signingKey)
+	keyGetter := func(context.Context) (any, error) {
+		return s.signingKey.GetPrivateKey(), nil
 	}
 	strategy := oidc.NewAccessTokenStrategy(compose.NewOAuth2RFC9068JWTStrategy(keyGetter, fositeConfig), common.EnvConfig.AppURL)
 
@@ -1056,7 +1052,7 @@ func (s *Service) newFositeTokenRequest(session fositeTokenSession) *fosite.Requ
 	request := fosite.NewRequest()
 	request.ID = session.RequestID
 	request.RequestedAt = requestedAt
-	request.Client = oidc.Client{OidcClient: model.OidcClient{Base: model.Base{ID: session.ClientID}}}
+	request.Client = oidc.Client{Client: model.Client{Base: model.Base{ID: session.ClientID}}}
 	request.RequestedScope = session.Scopes
 	request.GrantedScope = session.Scopes
 	request.RequestedAudience = fosite.Arguments{session.ClientID}
