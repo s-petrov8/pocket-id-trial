@@ -2,6 +2,7 @@ package onetimeaccess
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -13,7 +14,9 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
+	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 )
 
@@ -49,7 +52,7 @@ func (f fakeUserProvider) GetUser(ctx context.Context, userID string) (model.Use
 
 type fakeEmailSender struct{}
 
-func (fakeEmailSender) SendOneTimeAccessEmail(_ context.Context, _ *appconfig.AppConfigModel, _, _, _, _, _, _ string) error {
+func (fakeEmailSender) SendOneTimeAccessEmail(_ context.Context, _ *appconfig.AppConfigModel, _, _ string, _ *string, _, _, _ string, _ time.Duration) error {
 	return nil
 }
 
@@ -77,6 +80,39 @@ func newServiceForTest(t *testing.T, db *gorm.DB) (*Service, *local.Host, *fakeA
 	return svc, host, auditLog
 }
 
+type blockingUserProvider struct {
+	release chan struct{}
+}
+
+func (p blockingUserProvider) GetUser(context.Context, string) (model.User, error) {
+	<-p.release
+	return model.User{}, errors.New("released")
+}
+
+func TestRequestOneTimeAccessEmailDoesNotWaitForRegisteredUser(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	svc, _, _ := newServiceForTest(t, db)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	svc.userProvider = blockingUserProvider{release: release}
+	require.NoError(t, db.Create(&model.User{Username: "registered", Email: new("registered@example.com")}).Error)
+
+	dbConfig := appconfig.NewTestConfig(nil)
+	dbConfig.EmailOneTimeAccessAsUnauthenticatedEnabled = "true"
+	done := make(chan error)
+	go func() {
+		_, err := svc.RequestOneTimeAccessEmailAsUnauthenticatedUser(t.Context(), dbConfig, "registered@example.com", "", auditlogs.Origin{})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the response waited for the registered user to be loaded")
+	}
+}
+
 func TestGenerateTokenLength(t *testing.T) {
 	for _, test := range []struct {
 		name       string
@@ -87,7 +123,7 @@ func TestGenerateTokenLength(t *testing.T) {
 		{name: "long-lived", ttl: time.Hour, wantLength: longTokenLength},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			token, _, err := generateToken(test.ttl, false)
+			token, err := generateToken(test.ttl)
 
 			require.NoError(t, err)
 			require.Len(t, token, test.wantLength)
@@ -105,7 +141,7 @@ func TestExchangeTokenSuccess(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&user).Error)
 
-	token, _, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, false)
+	token, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, nil, false, "")
 	require.NoError(t, err)
 
 	dbConfig := appconfig.NewTestConfig(nil)
@@ -120,7 +156,7 @@ func TestExchangeTokenSuccess(t *testing.T) {
 
 	// The token must have been consumed
 	var state TokenState
-	err = host.GetState(t.Context(), TokenActorType, token, &state)
+	err = host.GetState(t.Context(), TokenActorType, utils.CreateSha256Hash(token), &state)
 	require.ErrorIs(t, err, actor.ErrStateNotFound)
 
 	// A sign-in audit log must have been created
@@ -137,8 +173,7 @@ func TestExchangeTokenAcceptsAmbiguousAliases(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&user).Error)
 
-	const token = "a10bc2"
-	require.NoError(t, host.SetState(t.Context(), TokenActorType, token, TokenState{
+	require.NoError(t, host.SetState(t.Context(), TokenActorType, utils.CreateSha256Hash("a10bc2"), TokenState{
 		UserID:    user.ID,
 		ExpiresAt: time.Now().Add(time.Minute),
 	}, &actor.SetStateOpts{TTL: time.Minute}))
@@ -170,9 +205,8 @@ func TestExchangeTokenDeviceMismatch(t *testing.T) {
 	require.NoError(t, db.Create(&user).Error)
 
 	// Store a token that requires a device token
-	token, deviceToken, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, true)
+	token, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, new("device-token"), false, "")
 	require.NoError(t, err)
-	require.NotNil(t, deviceToken)
 
 	dbConfig := appconfig.NewTestConfig(nil)
 	_, _, err = svc.ExchangeToken(t.Context(), dbConfig, token, "wrong-device-token", "", "", "", true)
@@ -181,9 +215,29 @@ func TestExchangeTokenDeviceMismatch(t *testing.T) {
 
 	// The token must not have been consumed on a device-token mismatch
 	var state TokenState
-	err = host.GetState(t.Context(), TokenActorType, token, &state)
+	err = host.GetState(t.Context(), TokenActorType, utils.CreateSha256Hash(token), &state)
 	require.NoError(t, err)
 	require.Equal(t, user.ID, state.UserID)
+
+	// The state store must hold neither the token nor the device token, so reading it doesn't hand out a working login code
+	require.Equal(t, utils.CreateSha256Hash("device-token"), *state.DeviceToken)
+	err = host.GetState(t.Context(), TokenActorType, token, &TokenState{})
+	require.ErrorIs(t, err, actor.ErrStateNotFound)
+}
+
+// A code in a mailbox the user no longer has, or never had, must not sign anyone in as them
+func TestExchangeTokenRejectsMailedCodeAfterEmailChange(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	svc, _, _ := newServiceForTest(t, db)
+	user := model.User{Username: "moved", Email: new("old@example.com")}
+	require.NoError(t, db.Create(&user).Error)
+
+	token, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, nil, false, "old@example.com")
+	require.NoError(t, err)
+	require.NoError(t, db.Model(&user).Update("email", "new@example.com").Error)
+
+	_, _, err = svc.ExchangeToken(t.Context(), appconfig.NewTestConfig(nil), token, "", "", "", "", false)
+	require.True(t, apperror.IsCode(err, apperror.CodeTokenInvalidOrExpired))
 }
 
 func TestExchangeTokenRejectsDisabledUser(t *testing.T) {
@@ -198,7 +252,7 @@ func TestExchangeTokenRejectsDisabledUser(t *testing.T) {
 	require.NoError(t, db.Create(&user).Error)
 
 	// Store a one-time access token for the disabled user in the actor state store
-	token, _, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, false)
+	token, err := StoreToken(t.Context(), svc.actorService, user.ID, time.Minute, nil, false, "")
 	require.NoError(t, err)
 
 	dbConfig := appconfig.NewTestConfig(nil)
@@ -210,7 +264,7 @@ func TestExchangeTokenRejectsDisabledUser(t *testing.T) {
 
 	// The token must have been restored (not consumed), since the exchange failed because the user is disabled
 	var state TokenState
-	err = host.GetState(t.Context(), TokenActorType, token, &state)
+	err = host.GetState(t.Context(), TokenActorType, utils.CreateSha256Hash(token), &state)
 	require.NoError(t, err)
 	require.Equal(t, user.ID, state.UserID)
 
@@ -226,4 +280,49 @@ func (f *fakeAuditLogger) CreateSignIn(ctx context.Context, event auditlogs.Even
 
 func (f *fakeAuditLogger) SendSignInNotification(_ context.Context, result auditlogs.SignInResult) {
 	f.notifications = append(f.notifications, result)
+}
+
+func TestLoginCodesForAdminsRequireAdminAccess(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	svc, _, _ := newServiceForTest(t, db)
+	admin := model.User{Username: "admin", Email: new("admin@example.com"), IsAdmin: true}
+	require.NoError(t, db.Create(&admin).Error)
+	member := model.User{Username: "member"}
+	require.NoError(t, db.Create(&member).Error)
+	loginCodes := auditlogs.Origin{Principal: authz.Principal{Scopes: authz.NewScopeSet(authz.UsersLoginCodes)}}
+	dbConfig := appconfig.NewTestConfig(nil)
+	dbConfig.EmailOneTimeAccessAsAdminEnabled = "true"
+
+	// Neither a link nor an emailed code may be created for an admin
+	_, err := svc.CreateToken(t.Context(), admin.ID, time.Minute, loginCodes)
+	require.True(t, apperror.IsCode(err, apperror.CodeForbidden), err)
+	err = svc.RequestOneTimeAccessEmailAsAdmin(t.Context(), dbConfig, admin.ID, time.Minute, loginCodes)
+	require.True(t, apperror.IsCode(err, apperror.CodeForbidden), err)
+
+	// A code created for a regular user stops working once they become an admin
+	token, err := svc.CreateToken(t.Context(), member.ID, time.Minute, loginCodes)
+	require.NoError(t, err)
+	require.NoError(t, db.Model(&member).Update("is_admin", true).Error)
+	_, _, err = svc.ExchangeToken(t.Context(), dbConfig, token, "", "1.2.3.4", "test-agent", "", false)
+	require.True(t, apperror.IsCode(err, apperror.CodeTokenInvalidOrExpired), err)
+}
+
+func TestLoginCodesForAdminsRequireSudoModeFromSessions(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	svc, _, _ := newServiceForTest(t, db)
+	admin := model.User{Username: "admin", IsAdmin: true}
+	require.NoError(t, db.Create(&admin).Error)
+	member := model.User{Username: "member"}
+	require.NoError(t, db.Create(&member).Error)
+
+	// Signing in as an admin hands over their access, while a code for a regular user is everyday admin work
+	session := auditlogs.Origin{Principal: authz.Principal{Kind: authz.KindSession, Scopes: authz.NewScopeSet(authz.UsersLoginCodes, authz.AdminAccessWrite)}}
+	_, err := svc.CreateToken(t.Context(), admin.ID, time.Minute, session)
+	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
+	_, err = svc.CreateToken(t.Context(), member.ID, time.Minute, session)
+	require.NoError(t, err)
+
+	session.Principal.SudoUntil = time.Now().Add(time.Minute)
+	_, err = svc.CreateToken(t.Context(), admin.ID, time.Minute, session)
+	require.NoError(t, err)
 }

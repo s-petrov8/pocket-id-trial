@@ -20,7 +20,9 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
+	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/backchannellogout"
+	"github.com/pocket-id/pocket-id/backend/internal/customclaims"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/emailverification"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
@@ -38,6 +40,7 @@ type Service struct {
 	backchannelLogout *backchannellogout.Service
 	fileStorage       storage.FileStorage
 	emailVerification EmailVerificationSender
+	ownAccountLimiter OwnAccountLimiter
 	auditLog          AuditLogger
 }
 
@@ -58,6 +61,7 @@ func newService(deps Dependencies) *Service {
 		backchannelLogout: deps.BackchannelLogout,
 		fileStorage:       deps.FileStorage,
 		emailVerification: deps.EmailVerification,
+		ownAccountLimiter: deps.OwnAccountLimiter,
 		auditLog:          deps.AuditLog,
 	}
 }
@@ -181,6 +185,20 @@ func (s *Service) GetUserGroups(ctx context.Context, userID string) ([]model.Use
 	return user.UserGroups, nil
 }
 
+// requireAdminAccessFor rejects a principal without admin access that acts on an admin, since changing an admin's account would hand over their access
+func (s *Service) requireAdminAccessFor(ctx context.Context, principal authz.Principal, userID string) error {
+	// An unknown user isn't an admin, so the route's handler reports it as not found
+	var isAdmin bool
+	err := s.db.WithContext(ctx).Model(&model.User{}).Select("is_admin").Where("id = ?", userID).Scan(&isAdmin).Error
+	if err != nil {
+		return fmt.Errorf("failed to check whether the user is an admin: %w", err)
+	}
+	if !isAdmin {
+		return nil
+	}
+	return principal.RequireAdminAccess()
+}
+
 func (s *Service) UpdateProfilePicture(ctx context.Context, userID string, file io.ReadSeeker) error {
 	// Validate the user ID to prevent directory traversal
 	_, err := uuid.Parse(userID)
@@ -301,6 +319,12 @@ func (s *Service) deleteUserInternal(ctx context.Context, cfg *appconfig.AppConf
 }
 
 func (s *Service) CreateUser(ctx context.Context, dbConfig *appconfig.AppConfigModel, input dto.UserCreateDto, origin auditlogs.Origin) (model.User, error) {
+	if input.IsAdmin {
+		if err := origin.Principal.RequireAdminAccess(); err != nil {
+			return model.User{}, err
+		}
+	}
+
 	tx := s.db.Begin()
 	defer func() {
 		tx.Rollback()
@@ -479,7 +503,7 @@ func (s *Service) touchUserGroups(ctx context.Context, tx *gorm.DB, ids []string
 }
 
 func (s *Service) applyDefaultCustomClaims(ctx context.Context, user *model.User, tx *gorm.DB, cfg *appconfig.AppConfigModel) error {
-	var claims []dto.CustomClaimCreateDto
+	var claims []customclaims.CustomClaimCreateDto
 	v := cfg.SignupDefaultCustomClaims
 	if v != "" && v != "[]" {
 		err := json.Unmarshal([]byte(v), &claims)
@@ -497,12 +521,37 @@ func (s *Service) applyDefaultCustomClaims(ctx context.Context, user *model.User
 	return nil
 }
 
-func (s *Service) UpdateUser(ctx context.Context, cfg *appconfig.AppConfigModel, userID string, updatedUser dto.UserCreateDto, updateOwnUser bool, isLdapSync bool, origin auditlogs.Origin) (model.User, error) {
-	// The send limiter is an actor that writes to the database, so it's asked before the transaction locks it on SQLite
+func (s *Service) UpdateUser(ctx context.Context, cfg *appconfig.AppConfigModel, userID string, update dto.Update[dto.UserCreateDto], updateOwnUser bool, isLdapSync bool, origin auditlogs.Origin) (model.User, error) {
+	// The limiters below are actors that write to the database, so they run before the transaction locks it on SQLite, on a preview of the update computed from an unlocked read
+	var current model.User
+	err := s.db.WithContext(ctx).Where("id = ?", userID).First(&current).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return model.User{}, apperror.UserNotFound()
+	} else if err != nil {
+		return model.User{}, err
+	}
+	preview, err := update(current)
+	if err != nil {
+		return model.User{}, err
+	}
+
+	// Changing the own username or email reports whether another account already has it, so it's throttled to slow down probing for existing users
+	if updateOwnUser && s.ownAccountLimiter != nil {
+		emailChanged := preview.Email != nil && (current.Email == nil || *current.Email != *preview.Email)
+		if (current.Username != preview.Username || emailChanged) && canEditProfile(cfg, &current, true, isLdapSync) {
+			allowed, retryAfter, err := s.ownAccountLimiter.Allow(ctx, userID)
+			if err != nil {
+				// Fail open like the rate-limit middleware, so a limiter error does not block the update
+				slog.WarnContext(ctx, "Rate limiter unavailable, allowing own account change", slog.String("userID", userID), slog.Any("error", err))
+			} else if !allowed {
+				return model.User{}, apperror.TooManyRequests().WithRetryAfter(retryAfter)
+			}
+		}
+	}
+
 	// A throttled change rejects the whole update instead of saving it without the email
 	sendAllowed := false
 	if updateOwnUser {
-		preview := updatedUser
 		change, err := s.prepareOwnEmailChange(ctx, cfg, userID, &preview, isLdapSync, s.db)
 		if err != nil {
 			return model.User{}, err
@@ -521,25 +570,35 @@ func (s *Service) UpdateUser(ctx context.Context, cfg *appconfig.AppConfigModel,
 		tx.Rollback()
 	}()
 
-	// Only an admin setting the flag can disable a user, so the previous state is only needed to detect that transition
-	canDisable := s.backchannelLogout != nil && !updateOwnUser && updatedUser.Disabled
-	var wasDisabled bool
-	if canDisable {
-		err := tx.
-			WithContext(ctx).
-			Model(&model.User{}).
-			Where("id = ?", userID).
-			Pluck("disabled", &wasDisabled).
-			Error
-		if err != nil {
+	// Lock the user and compute the update from it, so a PATCH merges onto the state it saves over
+	var locked model.User
+	err = tx.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", userID).First(&locked).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return model.User{}, apperror.UserNotFound()
+	} else if err != nil {
+		return model.User{}, err
+	}
+	updatedUser, err := update(locked)
+	if err != nil {
+		return model.User{}, err
+	}
+
+	// Editing an admin or making someone one decides who holds admin access
+	// An admin moving their own email elsewhere counts too, since a login code sent to the new address signs in with all of their access
+	emailChanged := updatedUser.Email != nil && (locked.Email == nil || *locked.Email != *updatedUser.Email)
+	if !isLdapSync && ((!updateOwnUser && (locked.IsAdmin || updatedUser.IsAdmin)) || (updateOwnUser && locked.IsAdmin && emailChanged)) {
+		if err := origin.Principal.RequireAdminAccess(); err != nil {
 			return model.User{}, err
 		}
 	}
 
+	// Only an admin setting the flag can disable a user, so the previous state is only needed to detect that transition
+	canDisable := s.backchannelLogout != nil && !updateOwnUser && updatedUser.Disabled
+	wasDisabled := locked.Disabled
+
 	// A user's own email change may have to be confirmed first, so that's decided before the update is applied
 	var change ownEmailChange
 	if updateOwnUser {
-		var err error
 		change, err = s.prepareOwnEmailChange(ctx, cfg, userID, &updatedUser, isLdapSync, tx)
 		if err != nil {
 			return model.User{}, err
@@ -551,7 +610,7 @@ func (s *Service) UpdateUser(ctx context.Context, cfg *appconfig.AppConfigModel,
 		}
 	}
 
-	_, err := s.updateUserInternal(ctx, cfg, userID, updatedUser, updateOwnUser, isLdapSync, origin, tx)
+	_, err = s.updateUserInternal(ctx, cfg, userID, updatedUser, updateOwnUser, isLdapSync, origin, tx)
 	if err != nil {
 		return model.User{}, err
 	}
@@ -654,9 +713,17 @@ func canEditProfile(cfg *appconfig.AppConfigModel, user *model.User, updateOwnUs
 	return !isLdapUser && (!updateOwnUser || cfg.AllowOwnAccountEdit.IsTrue())
 }
 
+// canEditOwnProfilePicture reports whether a user may change their own profile picture
+// Only users who may edit their own account can change it, and the directory provides an LDAP user's picture unless the override is enabled
+func canEditOwnProfilePicture(cfg *appconfig.AppConfigModel, user *model.User) bool {
+	isLdapUser := user.LdapID != nil && cfg.LdapEnabled.IsTrue()
+	return cfg.AllowOwnAccountEdit.IsTrue() && (!isLdapUser || cfg.LdapAllowProfilePictureOverride.IsTrue())
+}
+
 // updateUserInternal updates a user within an existing transaction
 func (s *Service) updateUserInternal(ctx context.Context, cfg *appconfig.AppConfigModel, userID string, updatedUser dto.UserCreateDto, updateOwnUser bool, isLdapSync bool, origin auditlogs.Origin, tx *gorm.DB) (model.User, error) {
-	if cfg.RequireUserEmail.IsTrue() && updatedUser.Email == nil {
+	// The LDAP sync keeps the stored email when the directory has none, so it only saves a user without an email that never had one
+	if cfg.RequireUserEmail.IsTrue() && updatedUser.Email == nil && !isLdapSync {
 		return model.User{}, apperror.MissingField("email")
 	}
 

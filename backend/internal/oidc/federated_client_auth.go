@@ -20,12 +20,18 @@ import (
 	"github.com/pocket-id/fosite"
 
 	"github.com/pocket-id/pocket-id/backend/internal/model"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 	jwkutils "github.com/pocket-id/pocket-id/backend/internal/utils/jwk"
 )
 
 const clientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer" // #nosec G101 -- OAuth assertion type identifier, not a credential
 
+// maxClientAssertionLength bounds a client assertion, which is decoded before its signature is verified and takes many times its length in memory once decoded
+const maxClientAssertionLength = 16 << 10
+
 var errNoFederatedClientAssertion = errors.New("no federated client assertion")
+
+var errMetadataClientAuthentication = fosite.ErrInvalidClient.WithHint("A client identified by a metadata document is a public client and must not send client authentication.")
 
 // federatedClientStore is the subset of the store the federated authenticator needs.
 type federatedClientStore interface {
@@ -98,27 +104,51 @@ func newClientAuthenticationStrategy(authenticator *federatedClientAuthenticator
 			return nil, err
 		}
 
-		return provider.DefaultClientAuthenticationStrategy(ctx, r, form)
+		client, err = provider.DefaultClientAuthenticationStrategy(ctx, r, form)
+		if err != nil {
+			return nil, err
+		}
+
+		// The default strategy ignores a secret sent by a public client, which a metadata document client must be refused for
+		_, basicSecret, _ := r.BasicAuth()
+		oidcClient, ok := client.(Client)
+		if ok && oidcClient.IsMetadataDocument() && (basicSecret != "" || form.Get("client_secret") != "") {
+			return nil, errMetadataClientAuthentication
+		}
+		return client, nil
 	}
 }
 
 // authenticateForm returns errNoFederatedClientAssertion when the form carries no
 // federated assertion, so the caller can fall back to other authentication methods.
 func (a *federatedClientAuthenticator) authenticateForm(ctx context.Context, form url.Values) (fosite.Client, error) {
-	if form.Get("client_assertion_type") != clientAssertionTypeJWTBearer || form.Get("client_assertion") == "" {
-		return nil, errNoFederatedClientAssertion
+	assertionType, assertion := form.Get("client_assertion_type"), form.Get("client_assertion")
+	if assertionType == clientAssertionTypeJWTBearer && assertion != "" {
+		return a.authenticateAssertion(ctx, assertion, form.Get("client_id"))
 	}
 
-	return a.authenticateAssertion(ctx, form.Get("client_assertion"), form.Get("client_id"))
+	// Any other assertion is left to the default strategy, which answers with invalid_request where a metadata document client must get invalid_client
+	if assertionType != "" || assertion != "" {
+		client, _ := a.clients.GetClient(ctx, form.Get("client_id"))
+		if oidcClient, ok := client.(Client); ok && oidcClient.IsMetadataDocument() {
+			return nil, errMetadataClientAuthentication
+		}
+	}
+	return nil, errNoFederatedClientAssertion
 }
 
 // authenticateAssertion validates the assertion JWT against the client's configured
 // federated identity. An empty clientID falls back to the assertion's subject.
 func (a *federatedClientAuthenticator) authenticateAssertion(ctx context.Context, assertion string, clientID string) (fosite.Client, error) {
+	// Failures that only depend on the assertion itself are answered with their actual reason
+	if len(assertion) > maxClientAssertionLength {
+		return nil, fosite.ErrInvalidClient.WithHintf("Client assertion is longer than %d bytes.", maxClientAssertionLength)
+	}
+
 	rawAssertion := []byte(assertion)
 	insecureToken, err := jwt.ParseInsecure(rawAssertion)
 	if err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Invalid client assertion.").WithWrap(err)
+		return nil, fosite.ErrInvalidClient.WithHintf("Client assertion is not a valid JWT: %s", err).WithWrap(err)
 	}
 
 	issuer, _ := insecureToken.Issuer()
@@ -133,6 +163,13 @@ func (a *federatedClientAuthenticator) authenticateAssertion(ctx context.Context
 		return nil, fosite.ErrInvalidClient.WithHint("Client assertion is missing subject.")
 	}
 
+	// Failures that depend on the client's configuration all get the same answer, so callers can't tell which issuers it trusts
+	// The actual reason is logged for whoever debugs the client
+	reject := func(reason error) error {
+		slog.WarnContext(ctx, "Rejected a federated client assertion", "clientId", clientID, "issuer", utils.Truncate(issuer, 512), "error", reason)
+		return fosite.ErrInvalidClient.WithHint("Invalid client assertion.").WithWrap(reason)
+	}
+
 	client, err := a.clients.GetClient(ctx, clientID)
 	if err != nil {
 		return nil, fosite.ErrInvalidClient.WithWrap(err)
@@ -140,17 +177,22 @@ func (a *federatedClientAuthenticator) authenticateAssertion(ctx context.Context
 
 	oidcClient, ok := client.(Client)
 	if !ok {
-		return nil, errNoFederatedClientAssertion
+		return nil, reject(fmt.Errorf("unexpected client type %T", client))
+	}
+
+	// A metadata document client has no credential, so its assertion is refused here instead of being passed on as an unsupported one
+	if oidcClient.IsMetadataDocument() {
+		return nil, errMetadataClientAuthentication
 	}
 
 	federatedIdentity, ok := oidcClient.Credentials.FederatedIdentityForIssuer(issuer)
 	if !ok {
-		return nil, errNoFederatedClientAssertion
+		return nil, reject(errors.New("client has no federated identity for this issuer"))
 	}
 
 	jwks, err := a.keySetForIdentity(ctx, federatedIdentity)
 	if err != nil {
-		return nil, err
+		return nil, reject(err)
 	}
 
 	audience := federatedIdentity.Audience
@@ -172,7 +214,7 @@ func (a *federatedClientAuthenticator) authenticateAssertion(ctx context.Context
 		jwt.WithKeySet(jwks, jws.WithInferAlgorithmFromKey(true), jws.WithUseDefault(true)),
 	)
 	if err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Invalid client assertion.").WithWrap(err)
+		return nil, reject(fmt.Errorf("failed to verify the assertion: %w", err))
 	}
 
 	if federatedIdentity.ReplayProtection {
@@ -202,7 +244,7 @@ func (a *federatedClientAuthenticator) keySetForIdentity(ctx context.Context, fe
 	if len(federatedIdentity.PublicKeys) > 0 {
 		jwks, err := jwkutils.ParsePublicKeySet(federatedIdentity.PublicKeys)
 		if err != nil {
-			return nil, fosite.ErrInvalidClient.WithHint("Unable to load the public keys configured for the client assertion.").WithWrap(err)
+			return nil, fmt.Errorf("failed to load the configured public keys: %w", err)
 		}
 		return jwks, nil
 	}
@@ -214,7 +256,7 @@ func (a *federatedClientAuthenticator) keySetForIdentity(ctx context.Context, fe
 
 	jwks, err := a.fetchJWKSet(ctx, jwksURL)
 	if err != nil {
-		return nil, fosite.ErrInvalidClient.WithHint("Unable to fetch client assertion JWKS.").WithWrap(err)
+		return nil, fmt.Errorf("failed to fetch the JWKS: %w", err)
 	}
 
 	return jwks, nil

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // GenerateRandomAlphanumericString generates a random alphanumeric string of the given length
@@ -77,14 +77,6 @@ func GenerateRandomString(length int, charset string) (string, error) {
 	return result.String(), nil
 }
 
-func GetHostnameFromURL(rawURL string) string {
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return parsedURL.Hostname()
-}
-
 func CapitalizeFirstLetter(str string) string {
 	if str == "" {
 		return ""
@@ -113,12 +105,6 @@ func CamelCaseToSnakeCase(s string) string {
 	return strings.ToLower(s)
 }
 
-func CamelCaseToScreamingSnakeCase(s string) string {
-	s = reAcronymBoundary.ReplaceAllString(s, "${1}_${2}")
-	s = reLowerToUpper.ReplaceAllString(s, "${1}_${2}")
-	return strings.ToUpper(s)
-}
-
 // GetFirstCharacter returns the first non-whitespace character of the string, correctly handling Unicode
 func GetFirstCharacter(str string) string {
 	for _, c := range str {
@@ -130,4 +116,15 @@ func GetFirstCharacter(str string) string {
 
 	// Empty string case
 	return ""
+}
+
+// Truncate shortens s to at most maxBytes bytes without splitting a multi-byte character
+func Truncate(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }

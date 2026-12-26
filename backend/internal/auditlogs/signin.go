@@ -4,16 +4,19 @@ import (
 	"context"
 	"log/slog"
 
-	userAgentParser "github.com/mileusna/useragent"
 	"gorm.io/gorm"
 
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 )
 
 // CreateSignIn records a successful login and applies the global notification policy
 // The caller must send the notification only after the login commits
 func (s *service) CreateSignIn(ctx context.Context, event Event, ipAddress, userAgent, userID, browserToken string, tx *gorm.DB, notificationMode appconfig.AppConfigValue) SignInResult {
+	// Compare the sign-in history against the User-Agent as it is stored
+	userAgent = utils.TruncateUserAgent(userAgent)
+
 	data := Data{}
 	if s.isNewBrowser(ctx, tx, userID, userAgent) {
 		data["newBrowser"] = "true"
@@ -91,7 +94,7 @@ func (s *service) isNewBrowser(ctx context.Context, tx *gorm.DB, userID, userAge
 }
 
 func browserFamily(userAgent string) string {
-	ua := userAgentParser.Parse(userAgent)
+	ua := utils.ParseUserAgent(userAgent)
 	return ua.Name + "|" + ua.OS
 }
 
@@ -138,6 +141,7 @@ func (s *service) SendSignInNotification(ctx context.Context, result SignInResul
 			dbConfig,
 			user.FullName(),
 			*user.Email,
+			user.Locale,
 			ipAddress,
 			entry.Country,
 			entry.City,
@@ -152,17 +156,17 @@ func (s *service) SendSignInNotification(ctx context.Context, result SignInResul
 	}()
 }
 
-// signInMethod describes the successful login rather than the credential used to approve another device
+// signInMethod returns the email message key that describes the successful login rather than the credential used to approve another device
 func signInMethod(event Event) string {
 	switch event { //nolint:exhaustive // Other audit events are not sign-ins
 	case EventSignIn:
-		return "Passkey"
+		return "sign_in_method_passkey"
 	case EventOneTimeAccessTokenSignIn:
-		return "One-time code"
+		return "sign_in_method_one_time_code"
 	case EventRemoteSignIn:
-		return "Another device (QR code)"
+		return "sign_in_method_another_device"
 	default:
-		return "Unknown"
+		return "unknown"
 	}
 }
 

@@ -2,9 +2,13 @@ package middleware
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -19,6 +23,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
+	"github.com/pocket-id/pocket-id/backend/internal/httpserver"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/oidc"
@@ -28,6 +33,9 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/utils/cookie"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 )
+
+// #nosec G101
+const staticAPIKey = "static-raw-api-key"
 
 func TestAuthorizationWithRealCredentials(t *testing.T) {
 	gin.SetMode(gin.TestMode)
@@ -41,8 +49,9 @@ func TestAuthorizationWithRealCredentials(t *testing.T) {
 
 	db := testutils.NewDatabaseForTest(t)
 
-	usersModule := users.New(users.Dependencies{DB: db})
-	apiKeyModule, err := apikey.New(t.Context(), apikey.Dependencies{DB: db, CleanupDisabled: true})
+	usersModule, err := users.New(users.Dependencies{DB: db, CleanupDisabled: true})
+	require.NoError(t, err)
+	apiKeyModule, err := apikey.New(apikey.Dependencies{DB: db, StaticApiKey: staticAPIKey, CleanupDisabled: true})
 	require.NoError(t, err)
 
 	// Create one credential of each kind for a regular user, an admin and a disabled user
@@ -99,14 +108,14 @@ func TestAuthorizationWithRealCredentials(t *testing.T) {
 	}}
 	accessTokens["group-restricted-token"] = groupRestrictedToken
 	apiRouter := NewAuthorization(apiKeyModule, accessTokens, usersModule, sessions, appconfig.StaticResolver{Config: cfg}).Router(router.Group("/api"))
-	ok := func(c *gin.Context) {
+	ok := httpserver.Endpoint{Handler: func(c *gin.Context) {
 		c.String(http.StatusOK, authz.PrincipalFrom(c).UserID)
-	}
+	}}
 	apiRouter.GET("/session-only", authz.AccountSession, ok)
 	apiRouter.GET("/account", authz.AccountRead, ok)
 	apiRouter.GET("/apps", authz.AccountApps, ok)
 	apiRouter.GET("/authorize", authz.AccountAuthorize, ok)
-	apiRouter.GET("/admin", authz.UsersRead, ok)
+	apiRouter.GET("/admin/users", authz.UsersRead, ok)
 
 	tests := []struct {
 		name          string
@@ -121,14 +130,16 @@ func TestAuthorizationWithRealCredentials(t *testing.T) {
 		{name: "session on session-only route", path: "/api/session-only", sessionCookie: userSession, status: http.StatusOK, userID: user.ID},
 		{name: "API key on session-only route", path: "/api/session-only", apiKey: adminAPIKey, status: http.StatusForbidden, errorCode: "api_key_auth_not_allowed"},
 		{name: "API key on account route", path: "/api/account", apiKey: userAPIKey, status: http.StatusOK, userID: user.ID},
-		{name: "regular user session on admin route", path: "/api/admin", sessionCookie: userSession, status: http.StatusForbidden, errorCode: "forbidden"},
-		{name: "regular user API key that stores admin scopes on admin route", path: "/api/admin", apiKey: userAPIKey, status: http.StatusForbidden, errorCode: "forbidden"},
-		{name: "admin API key on admin route", path: "/api/admin", apiKey: adminAPIKey, status: http.StatusOK, userID: admin.ID},
-		{name: "admin API key without the route's scope", path: "/api/admin", apiKey: adminAccountOnlyAPIKey, status: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "regular user session on admin route", path: "/api/admin/users", sessionCookie: userSession, status: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "regular user API key that stores admin scopes on admin route", path: "/api/admin/users", apiKey: userAPIKey, status: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "admin API key on admin route", path: "/api/admin/users", apiKey: adminAPIKey, status: http.StatusOK, userID: admin.ID},
+		{name: "admin API key without the route's scope", path: "/api/admin/users", apiKey: adminAccountOnlyAPIKey, status: http.StatusForbidden, errorCode: "forbidden"},
 		{name: "admin API key with the route's scope", path: "/api/account", apiKey: adminAccountOnlyAPIKey, status: http.StatusOK, userID: admin.ID},
+		{name: "static API key on admin route", path: "/api/admin/users", apiKey: staticAPIKey, status: http.StatusOK},
+		{name: "static API key on account route", path: "/api/account", apiKey: staticAPIKey, status: http.StatusForbidden, errorCode: "api_key_auth_not_allowed"},
 		{name: "revoked session", path: "/api/account", sessionCookie: revokedSession, status: http.StatusUnauthorized, errorCode: "not_signed_in"},
 		{name: "session token in the Authorization header", path: "/api/account", authorization: "Bearer " + userSession, status: http.StatusUnauthorized, errorCode: "not_signed_in"},
-		{name: "invalid session cookie falls back to API key", path: "/api/admin", sessionCookie: "not-a-jwt", apiKey: adminAPIKey, status: http.StatusOK, userID: admin.ID},
+		{name: "invalid session cookie falls back to API key", path: "/api/admin/users", sessionCookie: "not-a-jwt", apiKey: adminAPIKey, status: http.StatusOK, userID: admin.ID},
 		{name: "disabled user's API key", path: "/api/account", apiKey: disabledAPIKey, status: http.StatusForbidden, errorCode: "user_disabled"},
 		{name: "verified user session on apps route", path: "/api/apps", sessionCookie: userSession, status: http.StatusOK, userID: user.ID},
 		{name: "unverified user session on session-only route", path: "/api/session-only", sessionCookie: unverifiedSession, status: http.StatusOK, userID: unverified.ID},
@@ -138,18 +149,18 @@ func TestAuthorizationWithRealCredentials(t *testing.T) {
 		{name: "verified user session on authorize route", path: "/api/authorize", sessionCookie: userSession, status: http.StatusOK, userID: user.ID},
 		{name: "unverified user API key on account route", path: "/api/account", apiKey: unverifiedAPIKey, status: http.StatusOK, userID: unverified.ID},
 		{name: "unverified user API key on apps route", path: "/api/apps", apiKey: unverifiedAPIKey, status: http.StatusForbidden, errorCode: "email_verification_required"},
-		{name: "unverified admin API key on admin route", path: "/api/admin", apiKey: unverifiedAdminAPIKey, status: http.StatusOK, userID: unverifiedAdmin.ID},
+		{name: "unverified admin API key on admin route", path: "/api/admin/users", apiKey: unverifiedAdminAPIKey, status: http.StatusOK, userID: unverifiedAdmin.ID},
 		{name: "unknown API key", path: "/api/account", apiKey: "unknown", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
-		{name: "admin OAuth token on admin route", path: "/api/admin", authorization: "Bearer admin-token", status: http.StatusOK, userID: admin.ID},
-		{name: "admin OAuth token without the route's scope", path: "/api/admin", authorization: "Bearer admin-account-token", status: http.StatusForbidden, errorCode: "forbidden"},
-		{name: "regular user OAuth token that carries an admin scope", path: "/api/admin", authorization: "Bearer user-admin-token", status: http.StatusForbidden, errorCode: "forbidden"},
-		{name: "disabled user's OAuth token", path: "/api/admin", authorization: "Bearer disabled-token", status: http.StatusForbidden, errorCode: "user_disabled"},
-		{name: "OAuth token of a client the user lost group access to", path: "/api/admin", authorization: "Bearer group-restricted-token", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
+		{name: "admin OAuth token on admin route", path: "/api/admin/users", authorization: "Bearer admin-token", status: http.StatusOK, userID: admin.ID},
+		{name: "admin OAuth token without the route's scope", path: "/api/admin/users", authorization: "Bearer admin-account-token", status: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "regular user OAuth token that carries an admin scope", path: "/api/admin/users", authorization: "Bearer user-admin-token", status: http.StatusForbidden, errorCode: "forbidden"},
+		{name: "disabled user's OAuth token", path: "/api/admin/users", authorization: "Bearer disabled-token", status: http.StatusForbidden, errorCode: "user_disabled"},
+		{name: "OAuth token of a client the user lost group access to", path: "/api/admin/users", authorization: "Bearer group-restricted-token", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
 		{name: "OAuth token on session-only route", path: "/api/session-only", authorization: "Bearer session-scope-token", status: http.StatusForbidden, errorCode: "oauth_token_auth_not_allowed"},
-		{name: "custom API token with a colliding scope key", path: "/api/admin", authorization: "Bearer custom-api-token", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
+		{name: "custom API token with a colliding scope key", path: "/api/admin/users", authorization: "Bearer custom-api-token", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
 		{name: "unverified user OAuth token on apps route", path: "/api/apps", authorization: "Bearer unverified-api-token", status: http.StatusForbidden, errorCode: "email_verification_required"},
 		{name: "unknown OAuth token", path: "/api/account", authorization: "Bearer unknown", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
-		{name: "client acting as itself on admin route", path: "/api/admin", authorization: "Bearer machine-token", status: http.StatusOK, userID: ""},
+		{name: "client acting as itself on admin route", path: "/api/admin/users", authorization: "Bearer machine-token", status: http.StatusOK, userID: ""},
 		{name: "client acting as itself on account route", path: "/api/account", authorization: "Bearer machine-token", status: http.StatusForbidden, errorCode: "client_token_auth_not_allowed"},
 		{name: "client acting as itself on session-only route", path: "/api/session-only", authorization: "Bearer machine-token", status: http.StatusForbidden, errorCode: "oauth_token_auth_not_allowed"},
 		{name: "no credentials", path: "/api/account", status: http.StatusUnauthorized, errorCode: "not_signed_in"},
@@ -182,6 +193,100 @@ func TestAuthorizationWithRealCredentials(t *testing.T) {
 			require.Equal(t, test.errorCode, body["code"])
 		})
 	}
+}
+
+func TestDeviceBoundSession(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	originalEnvConfig := common.EnvConfig
+	defer func() {
+		common.EnvConfig = originalEnvConfig
+	}()
+	common.EnvConfig.AppURL = "https://test.example.com"
+	common.EnvConfig.EncryptionKey = []byte("0123456789abcdef0123456789abcdef")
+
+	db := testutils.NewDatabaseForTest(t)
+	usersModule, err := users.New(users.Dependencies{DB: db, CleanupDisabled: true})
+	require.NoError(t, err)
+	user := createUserForAuthorizationTest(t, db, "bound-user", false, false, true)
+
+	var sessions *session.Module
+	testutils.NewActorHostForTest(t, func(t *testing.T, h *local.Host) {
+		sessions, err = session.New(session.Dependencies{Actors: h, IPLocator: noIPLocation{}, AuditLog: nopAuditLogger{}, EndNotifier: noEndNotifier{}})
+		require.NoError(t, err)
+	})
+
+	// Mount the session routes, which include the DBSC endpoints, next to a route that requires a signed-in user
+	router := gin.New()
+	router.Use(NewErrorHandlerMiddleware().Add())
+	apiRouter := NewAuthorization(nil, fakeAccessTokenVerifier{}, usersModule, sessions, appconfig.StaticResolver{Config: appconfig.NewTestConfig(nil)}).Router(router.Group("/api"))
+	sessions.RegisterRoutes(apiRouter, func(c *gin.Context) { c.Next() })
+	apiRouter.GET("/account", authz.AccountRead, httpserver.Endpoint{Handler: func(c *gin.Context) {
+		c.String(http.StatusOK, authz.PrincipalFrom(c).UserID)
+	}})
+
+	serve := func(method, path, token string, headers map[string]string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(t.Context(), method, path, nil)
+		req.AddCookie(&http.Cookie{Name: cookie.SessionTokenCookieName, Value: token, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		for name, value := range headers {
+			req.Header.Set(name, value)
+		}
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	// bind signs a user in and binds the session like a browser with DBSC does, and returns the token and the binding cookie
+	bind := func(t *testing.T) (string, *http.Cookie) {
+		token, err := sessions.Create(t.Context(), user.ID, "phr", "", "", time.Hour, true)
+		require.NoError(t, err)
+		deviceKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		require.NoError(t, err)
+
+		// Register the device key with the challenge of the sign-in response
+		announcement := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(announcement)
+		session.AnnounceBinding(c, token)
+		registration := regexp.MustCompile(`challenge="([^"]+)"`).FindStringSubmatch(announcement.Header().Get("Secure-Session-Registration"))
+		require.NotNil(t, registration)
+		recorder := serve(http.MethodPost, "/api/sessions/current/binding", token, map[string]string{"Secure-Session-Response": testutils.DBSCProof(t, deviceKey, registration[1], deviceKey)})
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+
+		// Refresh with the challenge registration returned, which issues the first binding cookie without any session cookie
+		challenge := regexp.MustCompile(`^"([^"]+)";id="([^"]+)"$`).FindStringSubmatch(recorder.Header().Get("Secure-Session-Challenge"))
+		require.NotNil(t, challenge)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, session.BindingRefreshPath, nil)
+		req.Header.Set("Sec-Secure-Session-Id", challenge[2])
+		req.Header.Set("Secure-Session-Response", testutils.DBSCProof(t, deviceKey, challenge[1], nil))
+		recorder = httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		cookies := recorder.Result().Cookies()
+		require.Len(t, cookies, 1)
+		return token, cookies[0]
+	}
+
+	token, bindingCookie := bind(t)
+	otherToken, otherBindingCookie := bind(t)
+
+	t.Run("accepts a bound session with its binding cookie", func(t *testing.T) {
+		recorder := serve(http.MethodGet, "/api/account", token, nil, bindingCookie)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.Equal(t, user.ID, recorder.Body.String())
+	})
+
+	t.Run("rejects a bound session without its binding cookie", func(t *testing.T) {
+		recorder := serve(http.MethodGet, "/api/account", token, nil)
+		require.Equal(t, http.StatusUnauthorized, recorder.Code)
+	})
+
+	t.Run("rejects a bound session with the binding cookie of another session", func(t *testing.T) {
+		recorder := serve(http.MethodGet, "/api/account", otherToken, nil, &http.Cookie{Name: otherBindingCookie.Name, Value: bindingCookie.Value, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+		require.Equal(t, http.StatusUnauthorized, recorder.Code)
+	})
 }
 
 type nopAuditLogger struct{}

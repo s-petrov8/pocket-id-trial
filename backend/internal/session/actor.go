@@ -33,7 +33,17 @@ const (
 	methodRevoke    = "revoke"
 	methodRevokeAll = "revokeAll"
 	methodRemember  = "remember"
+	methodSudo      = "sudo"
+
+	methodBind           = "bind"
+	methodRefreshBinding = "refreshBinding"
 )
+
+// sudoDuration ends sudo mode however much it is used, so a passkey is proven again at least this often
+const sudoDuration = 2 * time.Hour
+
+// sudoIdleTimeout ends sudo mode once nothing has relied on it for this long
+const sudoIdleTimeout = 15 * time.Minute
 
 // Session is a browser in which a user is signed in to Pocket ID
 type Session struct {
@@ -50,6 +60,27 @@ type Session struct {
 	ExpiresAt            time.Time
 	// IdleTimeout ends the session once it has gone unused for this long, and is zero for a session that lasts until ExpiresAt
 	IdleTimeout time.Duration
+	// SudoStartedAt and SudoUsedAt are when the user last proved who they are and when a request last relied on that, see SudoUntil
+	SudoStartedAt time.Time
+	SudoUsedAt    time.Time
+	// BindingKey is the public JWK of the device key the browser bound the session to with DBSC, and empty while the session is not bound
+	BindingKey []byte
+	// BindingChallenge is the challenge the browser has to sign with the device key on its next refresh
+	BindingChallenge string
+	// BindingSecret signs the session's binding cookies and is set on the first refresh, from which on the session requires a binding cookie
+	BindingSecret string
+}
+
+// SudoUntil is when the session's sudo mode ends unless it is used before then
+// Sudo mode is required for what would turn a hijacked session into lasting access, so the session cookie alone is not enough for it
+// A session that never entered it gets a time in the distant past
+func (s Session) SudoUntil() time.Time {
+	idleEnd := s.SudoUsedAt.Add(sudoIdleTimeout)
+	maxEnd := s.SudoStartedAt.Add(sudoDuration)
+	if maxEnd.Before(idleEnd) {
+		return maxEnd
+	}
+	return idleEnd
 }
 
 // endsAt is when the session stops being valid, which comes before ExpiresAt once a session with an idle timeout goes unused
@@ -83,6 +114,26 @@ type validateResponse struct {
 
 type sessionRequest struct {
 	SessionID string
+}
+
+type sudoRequest struct {
+	SessionID string
+	// Start enters sudo mode, while a request without it only records that sudo mode was used
+	Start bool
+}
+
+type bindRequest struct {
+	SessionID string
+	Key       []byte
+	Challenge string
+}
+
+type refreshBindingRequest struct {
+	SessionID string
+	// Challenge is the challenge the browser signed, which must still be the session's current one, so a proof is accepted only once
+	Challenge     string
+	NextChallenge string
+	Secret        string
 }
 
 type revokeAllRequest struct {
@@ -143,6 +194,24 @@ func (a *sessionsActor) Invoke(ctx context.Context, method string, data actor.En
 			return nil, err
 		}
 		return a.remember(ctx, req.SessionID)
+	case methodSudo:
+		var req sudoRequest
+		if err := decode(data, method, &req); err != nil {
+			return nil, err
+		}
+		return nil, a.sudo(ctx, req)
+	case methodBind:
+		var req bindRequest
+		if err := decode(data, method, &req); err != nil {
+			return nil, err
+		}
+		return a.bind(ctx, req)
+	case methodRefreshBinding:
+		var req refreshBindingRequest
+		if err := decode(data, method, &req); err != nil {
+			return nil, err
+		}
+		return a.refreshBinding(ctx, req)
 	default:
 		return nil, common.ErrUnsupportedActorMethod{Method: method}
 	}
@@ -316,6 +385,69 @@ func (a *sessionsActor) remember(ctx context.Context, sessionID string) (Session
 
 	session.IdleTimeout = 0
 	state.Sessions[sessionID] = session
+	return session, a.save(ctx, state)
+}
+
+// sudo puts a session into sudo mode or records that its sudo mode was used
+func (a *sessionsActor) sudo(ctx context.Context, req sudoRequest) error {
+	state, err := a.loadForWrite(ctx)
+	if err != nil {
+		return err
+	}
+
+	// A use only counts while sudo mode lasts, so it can't revive one that has ended
+	session, ok := state.Sessions[req.SessionID]
+	now := time.Now()
+	if !ok || (!req.Start && !session.SudoUntil().After(now)) {
+		return nil
+	}
+
+	if req.Start {
+		session.SudoStartedAt = now
+	}
+	session.SudoUsedAt = now
+	state.Sessions[req.SessionID] = session
+	return a.save(ctx, state)
+}
+
+// bind stores the device key of a session that is not bound yet, and reports whether it did
+func (a *sessionsActor) bind(ctx context.Context, req bindRequest) (bool, error) {
+	state, err := a.loadForWrite(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	// A bound session keeps its key, so whoever holds the session token can't replace the browser's key with their own
+	session, ok := state.Sessions[req.SessionID]
+	if !ok || len(session.BindingKey) > 0 {
+		return false, nil
+	}
+
+	session.BindingKey = req.Key
+	session.BindingChallenge = req.Challenge
+	state.Sessions[req.SessionID] = session
+	return true, a.save(ctx, state)
+}
+
+// refreshBinding moves a bound session to its next challenge if the browser signed the current one, and returns the session
+// It returns the zero Session when the session does not exist
+func (a *sessionsActor) refreshBinding(ctx context.Context, req refreshBindingRequest) (Session, error) {
+	state, err := a.loadForWrite(ctx)
+	if err != nil {
+		return Session{}, err
+	}
+
+	// Another refresh may have used the challenge since it was verified, and the caller then sees the session still on another challenge
+	session, ok := state.Sessions[req.SessionID]
+	if !ok || session.BindingChallenge != req.Challenge {
+		return session, nil
+	}
+
+	session.BindingChallenge = req.NextChallenge
+	if session.BindingSecret == "" {
+		session.BindingSecret = req.Secret
+	}
+	state.Sessions[req.SessionID] = session
 	return session, a.save(ctx, state)
 }
 

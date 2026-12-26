@@ -46,9 +46,7 @@
 	let deviceLoginOutcome: 'approved' | 'denied' | undefined = $state();
 	let deviceLoginDecision: 'approve' | 'deny' | undefined = $state();
 	let failure: { message: string; code?: string; closed: boolean } | undefined = $state();
-	let authorizationRequired = $state(false);
 	let selectedScopes: string[] = $state([]);
-	let reauthenticationRequired = $state(false);
 	let reauthenticated = $state(false);
 	let normalizedUserCode = $derived(
 		userCode.trim().toUpperCase().replaceAll('I', '1').replaceAll('O', '0')
@@ -70,7 +68,7 @@
 				? 'authorized'
 				: deviceLoginInfo
 					? 'review'
-					: client && (authorizationRequired || reauthenticationRequired)
+					: client
 						? 'consent'
 						: 'enter'
 	);
@@ -84,6 +82,8 @@
 					: undefined)
 	);
 	const statusFailure = $derived(codeFailure ? undefined : failure);
+	// Granted scopes stay in view after approving, so the wide card does not collapse into a small one
+	const showScopes = $derived(view === 'consent' || view === 'authorized');
 
 	// Typing again clears the last outcome
 	$effect(() => {
@@ -116,30 +116,20 @@
 				return;
 			}
 
-			const info = await oidcService.getDeviceCodeInfo(normalizedUserCode);
-			deviceInfo = info;
-
-			if (info.authorizationRequired && !authorizationRequired) {
-				authorizationRequired = true;
+			// The consent screen is always shown, even for a client the user approved before, because anyone may have started the device request
+			if (!deviceInfo) {
+				deviceInfo = await oidcService.getDeviceCodeInfo(normalizedUserCode);
 				// Every requested scope starts selected so the user only has to deselect the ones they do not want to grant
-				selectedScopes = [...(info.scope ?? [])];
+				selectedScopes = [...(deviceInfo.scope ?? [])];
 				return;
 			}
 
-			if (info.reauthenticationRequired && !reauthenticationRequired && !authorizationRequired) {
-				reauthenticationRequired = true;
-				return;
-			}
-
-			if (info.reauthenticationRequired && !reauthenticated) {
+			if (deviceInfo.reauthenticationRequired && !reauthenticated) {
 				await reauthenticate();
 				reauthenticated = true;
 			}
 
-			await oidcService.verifyDeviceCode(
-				normalizedUserCode,
-				authorizationRequired ? selectedScopes : undefined
-			);
+			await oidcService.verifyDeviceCode(normalizedUserCode, selectedScopes);
 			success = true;
 		} catch (error) {
 			setFailure(error);
@@ -207,7 +197,7 @@
 	{/if}
 {/snippet}
 
-<SignInWrapper wide={view === 'consent' && authorizationRequired}>
+<SignInWrapper wide={showScopes}>
 	{#if client && (view === 'consent' || view === 'authorized')}
 		<AuthorizeTiles {client} success={view === 'authorized'} error={!!statusFailure} />
 	{:else}
@@ -282,7 +272,7 @@
 		</ActionPanel>
 	{:else if view === 'consent' && client}
 		<AuthHeading title={client.name}>
-			{@render status(m.auth_wants_to_use_account_on_device({ appName: $appConfigStore.appName }))}
+			{@render status(m.auth_use_account_on_another_device({ appName: $appConfigStore.appName }))}
 		</AuthHeading>
 		<TrustLine {client} />
 		<div class="mb-6">
@@ -330,16 +320,19 @@
 	{/if}
 
 	{#snippet side()}
-		{#if view === 'consent' && client}
-			{#if authorizationRequired}
-				<div class="mb-6">
-					<ScopeList
-						scopes={deviceInfo!.scope || []}
-						scopeInfo={deviceInfo!.scopeInfo || []}
-						bind:selectedScopes
-					/>
-				</div>
-			{/if}
+		{#if view === 'authorized'}
+			<!-- The granted scopes only fill the second column, because stacked under the outcome they would read as another question -->
+			<div class="max-lg:hidden">
+				<ScopeList scopes={selectedScopes} scopeInfo={deviceInfo!.scopeInfo || []} />
+			</div>
+		{:else if view === 'consent' && client}
+			<div class="mb-6">
+				<ScopeList
+					scopes={deviceInfo!.scope || []}
+					scopeInfo={deviceInfo!.scopeInfo || []}
+					bind:selectedScopes
+				/>
+			</div>
 			<ActionPanel>
 				<div class="flex flex-col items-center gap-3">
 					{#if failure?.code === 'email_verification_required'}

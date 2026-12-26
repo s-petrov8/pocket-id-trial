@@ -6,10 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-webauthn/webauthn/metadata"
+	"github.com/go-webauthn/webauthn/metadata/providers/memory"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/protocol/webauthncbor"
 	"github.com/go-webauthn/webauthn/protocol/webauthncose"
 	gowebauthn "github.com/go-webauthn/webauthn/webauthn"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -79,22 +82,28 @@ func TestBeginCeremoniesUseRequestConfig(t *testing.T) {
 		name                 string
 		userVerification     appconfig.AppConfigValue
 		authenticator        appconfig.AppConfigValue
+		attestation          appconfig.AppConfigValue
 		wantUserVerification protocol.UserVerificationRequirement
 		wantAuthenticator    protocol.AuthenticatorAttachment
+		wantAttestation      protocol.ConveyancePreference
 	}{
 		{
 			name:                 "required verification with any authenticator",
 			userVerification:     "required",
 			authenticator:        "any",
+			attestation:          "none",
 			wantUserVerification: protocol.VerificationRequired,
 			wantAuthenticator:    "",
+			wantAttestation:      "",
 		},
 		{
-			name:                 "required verification with a platform authenticator",
+			name:                 "required verification with a verified platform authenticator",
 			userVerification:     "required",
 			authenticator:        "platform",
+			attestation:          "verified",
 			wantUserVerification: protocol.VerificationRequired,
 			wantAuthenticator:    protocol.Platform,
+			wantAttestation:      protocol.PreferDirectAttestation,
 		},
 		{
 			name:                 "preferred verification with a cross-platform authenticator",
@@ -120,14 +129,21 @@ func TestBeginCeremoniesUseRequestConfig(t *testing.T) {
 			})
 			require.NoError(t, err)
 
+			// Loaded metadata keeps the preload from downloading the real blob
+			provider, err := memory.New(memory.WithMetadata(map[uuid.UUID]*metadata.Entry{}))
+			require.NoError(t, err)
+			service.fidoMetadata = &fidoMetadata{provider: provider, refreshAt: time.Now().Add(time.Hour)}
+
 			dbConfig := &appconfig.AppConfigModel{
 				AppName:                         "Configured App",
 				WebauthnUserVerification:        tc.userVerification,
 				WebauthnAuthenticatorAttachment: tc.authenticator,
+				WebauthnAttestation:             tc.attestation,
 			}
 
-			registration, err := service.BeginRegistration(t.Context(), dbConfig, user.ID)
+			registration, err := service.BeginRegistration(t.Context(), dbConfig, authz.Principal{UserID: user.ID})
 			require.NoError(t, err)
+			assert.Equal(t, tc.wantAttestation, registration.Response.Attestation)
 			assert.Equal(t, tc.wantUserVerification, registration.Response.AuthenticatorSelection.UserVerification)
 			assert.Equal(t, tc.wantAuthenticator, registration.Response.AuthenticatorSelection.AuthenticatorAttachment)
 			assert.Equal(t, protocol.ResidentKeyRequirementRequired, registration.Response.AuthenticatorSelection.ResidentKey)
@@ -136,8 +152,10 @@ func TestBeginCeremoniesUseRequestConfig(t *testing.T) {
 			var session WebauthnSession
 			require.NoError(t, db.First(&session, "id = ?", registration.SessionID).Error)
 			assert.Contains(t, session.Extensions.Requested, protocol.ExtensionCredProps)
+			assert.Contains(t, session.Extensions.Requested, protocol.ExtensionPRF)
 			outputs := protocol.AuthenticationExtensionsClientOutputs{
 				CredProps: &protocol.CredentialPropertiesOutput{RK: new(true)},
+				PRF:       &protocol.PRFOutputs{Enabled: new(true)},
 			}
 			require.NoError(t, outputs.Verify(session.Extensions, protocol.CreateCeremony, protocol.UnsolicitedOutputPolicyReject))
 
@@ -276,7 +294,7 @@ func TestWebAuthnManagementOperationsReturnSpecificNotFoundErrors(t *testing.T) 
 	})
 	require.NoError(t, err)
 
-	_, err = service.BeginRegistration(t.Context(), &appconfig.AppConfigModel{}, "missing-user")
+	_, err = service.BeginRegistration(t.Context(), &appconfig.AppConfigModel{}, authz.Principal{UserID: "missing-user"})
 	require.True(t, apperror.IsCode(err, apperror.CodeUserNotFound))
 
 	_, err = service.UpdateCredential(t.Context(), "missing-user", "missing-passkey", "New name")
@@ -308,7 +326,7 @@ func TestCeremoniesRejectSessionThatDoesNotExist(t *testing.T) {
 	t.Run("registration rejects an unknown session", func(t *testing.T) {
 		service := setupService(t)
 
-		_, err := service.VerifyRegistration(t.Context(), &appconfig.AppConfigModel{}, "does-not-exist", userID, nil, "127.0.0.1", "")
+		_, err := service.VerifyRegistration(t.Context(), &appconfig.AppConfigModel{}, "does-not-exist", authz.Principal{UserID: userID}, nil, "127.0.0.1", "")
 
 		require.Error(t, err)
 		assert.True(t, apperror.IsCode(err, apperror.CodeInvalidWebAuthnSession))
@@ -327,7 +345,7 @@ func TestCeremoniesRejectSessionThatDoesNotExist(t *testing.T) {
 	t.Run("reauthentication rejects an unknown session", func(t *testing.T) {
 		service := setupService(t)
 
-		token, err := service.CreateReauthenticationTokenWithWebauthn(t.Context(), "does-not-exist", nil)
+		token, err := service.CreateReauthenticationTokenWithWebauthn(t.Context(), "does-not-exist", authz.Principal{}, nil)
 
 		assert.Empty(t, token)
 		require.Error(t, err)
@@ -346,7 +364,7 @@ func TestCeremoniesRejectSessionThatDoesNotExist(t *testing.T) {
 		}
 		require.NoError(t, service.db.Create(&expiredSession).Error)
 
-		token, err := service.CreateReauthenticationTokenWithWebauthn(t.Context(), expiredSession.ID, nil)
+		token, err := service.CreateReauthenticationTokenWithWebauthn(t.Context(), expiredSession.ID, authz.Principal{}, nil)
 
 		assert.Empty(t, token)
 		require.Error(t, err)
@@ -394,7 +412,7 @@ func TestUpdateCredentialKeepsAAGUID(t *testing.T) {
 		Username: userID,
 	}).Error)
 
-	credential := model.WebauthnCredential{
+	credential := WebauthnCredential{
 		Name:         "Original name",
 		CredentialID: []byte("test-credential"),
 		PublicKey:    []byte("test-public-key"),
@@ -410,7 +428,7 @@ func TestUpdateCredentialKeepsAAGUID(t *testing.T) {
 	assert.Equal(t, "New name", updated.Name)
 	assert.Equal(t, aaguid, updated.AAGUID)
 
-	var stored model.WebauthnCredential
+	var stored WebauthnCredential
 	require.NoError(t, db.First(&stored, "id = ?", credential.ID).Error)
 	assert.Equal(t, "New name", stored.Name)
 	assert.Equal(t, aaguid, stored.AAGUID)
@@ -429,4 +447,24 @@ func TestHasOversizedPublicKey(t *testing.T) {
 
 	assert.False(t, hasOversizedPublicKey(rsaKey(maxRSAKeyBits)))
 	assert.True(t, hasOversizedPublicKey(rsaKey(maxRSAKeyBits+8)))
+}
+
+func TestRequireSudoToEnroll(t *testing.T) {
+	session := authz.Principal{Kind: authz.KindSession}
+	passkeys := []WebauthnCredential{{}}
+
+	// Another passkey of an admin holds all of their access, so the session has to prove an existing one first
+	err := requireSudoToEnroll(session, &passkeyUser{User: model.User{IsAdmin: true}, credentials: passkeys})
+	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
+
+	// An admin who has no passkey yet has none to prove, and other users hold no admin access
+	require.NoError(t, requireSudoToEnroll(session, &passkeyUser{User: model.User{IsAdmin: true}}))
+	require.NoError(t, requireSudoToEnroll(session, &passkeyUser{credentials: passkeys}))
+
+	// A login code lets an admin replace lost passkeys, but only right after signing in with it
+	loginCode := authz.Principal{Kind: authz.KindSession, AuthenticationMethod: "otp", AuthenticationTime: time.Now()}
+	require.NoError(t, requireSudoToEnroll(loginCode, &passkeyUser{User: model.User{IsAdmin: true}, credentials: passkeys}))
+	loginCode.AuthenticationTime = time.Now().Add(-enrollmentWindow)
+	err = requireSudoToEnroll(loginCode, &passkeyUser{User: model.User{IsAdmin: true}, credentials: passkeys})
+	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
 }

@@ -230,31 +230,23 @@ func TestCamelCaseToSnakeCase(t *testing.T) {
 	}
 }
 
-func TestCamelCaseToScreamingSnakeCase(t *testing.T) {
+func TestTruncate(t *testing.T) {
 	tests := []struct {
-		name     string
 		input    string
+		maxBytes int
 		expected string
 	}{
-		{"empty string", "", ""},
-		{"simple camelCase", "camelCase", "CAMEL_CASE"},
-		{"PascalCase", "PascalCase", "PASCAL_CASE"},
-		{"multipleWordsInCamelCase", "multipleWordsInCamelCase", "MULTIPLE_WORDS_IN_CAMEL_CASE"},
-		{"consecutive uppercase", "HTTPRequest", "HTTP_REQUEST"},
-		{"single lowercase word", "word", "WORD"},
-		{"single uppercase word", "WORD", "WORD"},
-		{"with numbers", "camel123Case", "CAMEL123_CASE"},
-		{"with numbers in middle", "model2Name", "MODEL2_NAME"},
-		{"mixed case", "iPhone6sPlus", "I_PHONE6S_PLUS"},
+		{"short", 10, "short"},
+		{"abcdef", 3, "abc"},
+		// "ä" takes two bytes, so cutting through it keeps only the complete characters before it
+		{"aää", 4, "aä"},
+		{"ää", 1, ""},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := CamelCaseToScreamingSnakeCase(tt.input)
-			if result != tt.expected {
-				t.Errorf("CamelCaseToScreamingSnakeCase(%q) = %q, want %q", tt.input, result, tt.expected)
-			}
-		})
+		if result := Truncate(tt.input, tt.maxBytes); result != tt.expected {
+			t.Errorf("Truncate(%q, %d) = %q, expected %q", tt.input, tt.maxBytes, result, tt.expected)
+		}
 	}
 }
 

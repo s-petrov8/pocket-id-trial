@@ -74,6 +74,11 @@ func UnsupportedFileType(expected string) *Error {
 		WithDetail("expected_file_type", expected)
 }
 
+func UnsupportedPatchType(accepted string) *Error {
+	return New(CodePatchTypeNotSupported, http.StatusUnsupportedMediaType, "PATCH body must be of type "+accepted).
+		WithDetail("accepted_patch_types", accepted)
+}
+
 func FileTooLarge(maxSize string) *Error {
 	return New(CodeFileTooLarge, http.StatusRequestEntityTooLarge, "File must not exceed "+maxSize).WithDetail("max_size", maxSize)
 }
@@ -133,6 +138,18 @@ func SyncedPasskeyNotAllowed() *Error {
 
 func AuthenticatorAttachmentNotAllowed() *Error {
 	return New(CodeAuthenticatorAttachmentNotAllowed, http.StatusBadRequest, "This type of passkey is not allowed")
+}
+
+func PasskeyAttestationRequired() *Error {
+	return New(CodePasskeyAttestationRequired, http.StatusBadRequest, "Only passkeys on a verified authenticator are allowed")
+}
+
+func AuthenticatorNotCertified(cause error) *Error {
+	return Wrap(cause, CodeAuthenticatorNotCertified, http.StatusBadRequest, "This authenticator is not allowed")
+}
+
+func AttestationUnavailable(cause error) *Error {
+	return Wrap(cause, CodeAttestationUnavailable, http.StatusServiceUnavailable, "Passkeys can't be verified right now")
 }
 
 func ReservedClaim(key string) *Error {
@@ -276,6 +293,10 @@ func ReauthenticationRequiredWithCause(cause error) *Error {
 	return Wrap(cause, CodeReauthenticationRequired, http.StatusUnauthorized, "Reauthentication is required")
 }
 
+func SudoRequired() *Error {
+	return New(CodeSudoRequired, http.StatusForbidden, "Confirm your identity with your passkey to continue")
+}
+
 func OpenSignupDisabled() *Error {
 	return New(CodeOpenSignupDisabled, http.StatusForbidden, "Open user signup is not enabled")
 }
@@ -339,6 +360,10 @@ func InvalidEmailVerificationToken() *Error {
 
 func EmailVerificationRequired() *Error {
 	return New(CodeEmailVerificationRequired, http.StatusForbidden, "You must verify your email address before you can access this service.")
+}
+
+func EmailVerificationDisabled() *Error {
+	return New(CodeEmailVerificationDisabled, http.StatusForbidden, "Email verification is disabled")
 }
 
 func EmailChangeNotStarted(cause error) *Error {

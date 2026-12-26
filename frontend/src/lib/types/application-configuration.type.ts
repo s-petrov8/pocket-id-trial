@@ -11,6 +11,7 @@ export type AppConfig = {
 	emailOneTimeAccessAsAdminEnabled: boolean;
 	emailVerification: 'disabled' | 'optional' | 'required';
 	ldapEnabled: boolean;
+	ldapAllowProfilePictureOverride: boolean;
 	uiConfigDisabled: boolean;
 	appearance: Partial<Appearance>;
 	requireUserEmail: boolean;
@@ -49,6 +50,7 @@ export type AllAppConfig = AppConfig & {
 	ldapAttributeUserLastName: string;
 	ldapAttributeUserDisplayName: string;
 	ldapAttributeUserProfilePicture: string;
+	ldapAttributeUserLanguage: string;
 	ldapAttributeGroupMember: string;
 	ldapAttributeGroupUniqueIdentifier: string;
 	ldapAttributeGroupName: string;
@@ -58,6 +60,7 @@ export type AllAppConfig = AppConfig & {
 	webauthnUserVerification: 'required' | 'preferred';
 	webauthnAllowSyncedPasskeys: boolean;
 	webauthnAuthenticatorAttachment: 'any' | 'platform' | 'cross-platform';
+	webauthnAttestation: 'none' | 'verified' | 'l1' | 'l2' | 'l3';
 	// OIDC
 	cimdUrlAllowlist: string[];
 	autoCreateOidcClientSecret: boolean;

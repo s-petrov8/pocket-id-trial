@@ -784,16 +784,12 @@ test('Authorize new client with device authorization flow while not signed in', 
 	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
 });
 
+// Whoever started the device request gets the tokens, so the consent screen shows even for a client the user approved before or one that skips consent
 for (const scenario of [
-	{ name: 'new client', client: oidcClients.immich, consentRequired: true },
-	{ name: 'previously authorized client', client: oidcClients.nextcloud, consentRequired: false },
-	{ name: 'skip-consent client', client: oidcClients.skipConsent, consentRequired: false },
-	{
-		name: 'public skip-consent client',
-		client: oidcClients.skipConsent,
-		consentRequired: false,
-		isPublic: true
-	}
+	{ name: 'new client', client: oidcClients.immich },
+	{ name: 'previously authorized client', client: oidcClients.nextcloud },
+	{ name: 'skip-consent client', client: oidcClients.skipConsent },
+	{ name: 'public skip-consent client', client: oidcClients.skipConsent, isPublic: true }
 ]) {
 	for (const decision of ['authorize', 'cancel'] as const) {
 		test(`Device authorization requires code confirmation for ${scenario.name}: ${decision}`, async ({
@@ -803,7 +799,7 @@ for (const scenario of [
 			test.setTimeout(30000);
 			const client = scenario.client;
 			if (scenario.isPublic) {
-				const response = await request.put(`/api/oidc/clients/${client.id}`, {
+				const response = await request.put(`/api/admin/oidc/clients/${client.id}`, {
 					data: {
 						name: client.name,
 						callbackURLs: [client.callbackUrl],
@@ -847,10 +843,10 @@ for (const scenario of [
 				await expect(page).not.toHaveURL(/\/device/);
 			} else {
 				await page.getByRole('button', { name: 'Continue', exact: true }).click();
-				if (scenario.consentRequired) {
-					await expectScopes(page, ['Email', 'Profile']);
-					await page.getByRole('button', { name: 'Approve', exact: true }).click();
-				}
+				await expect(page.getByRole('heading', { name: client.name })).toBeVisible();
+				await expectScopes(page, ['Email', 'Profile']);
+				expect(approvals).toHaveLength(0);
+				await page.getByRole('button', { name: 'Approve', exact: true }).click();
 				await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
 			}
 
@@ -885,6 +881,10 @@ test('Authorize existing client with device authorization flow while not signed 
 	await (await passkeyUtil.init(page)).addPasskey();
 	await page.getByRole('button', { name: 'Continue', exact: true }).click();
 
+	await expectScopes(page, ['Email', 'Profile']);
+
+	await page.getByRole('button', { name: 'Approve' }).click();
+
 	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
 });
 
@@ -900,6 +900,9 @@ test('Device authorization submits manually entered codes with Enter', async ({ 
 	await page.getByRole('textbox', { name: 'Device code' }).fill(userCode);
 	expect(approvals).toHaveLength(0);
 	await page.getByRole('textbox', { name: 'Device code' }).press('Enter');
+	await expectScopes(page, ['Email', 'Profile']);
+	expect(approvals).toHaveLength(0);
+	await page.getByRole('button', { name: 'Approve' }).click();
 	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
 	expect(approvals).toHaveLength(1);
 });
@@ -909,7 +912,7 @@ test('Device authorization flow forces reauthentication when client requires it'
 	request
 }) => {
 	const client = oidcClients.nextcloud;
-	await request.put(`/api/oidc/clients/${client.id}`, {
+	await request.put(`/api/admin/oidc/clients/${client.id}`, {
 		data: {
 			name: client.name,
 			callbackURLs: [client.callbackUrl],
@@ -925,7 +928,9 @@ test('Device authorization flow forces reauthentication when client requires it'
 	});
 
 	const userCode = await oidcUtil.getUserCode(page, client.id, client.secret);
-	const directVerify = await page.request.post(`/api/oidc/device/verify?code=${userCode}`);
+	const directVerify = await page.request.post(`/api/oidc/device/verify?code=${userCode}`, {
+		data: {}
+	});
 	expect(directVerify.status()).toBe(401);
 
 	let reauthCalled = false;
@@ -1036,7 +1041,7 @@ test('Forces reauthentication when client requires it', async ({ page, request }
 		await route.continue();
 	});
 
-	await request.put(`/api/oidc/clients/${oidcClients.nextcloud.id}`, {
+	await request.put(`/api/admin/oidc/clients/${oidcClients.nextcloud.id}`, {
 		data: {
 			name: oidcClients.nextcloud.name,
 			callbackURLs: [oidcClients.nextcloud.callbackUrl],
@@ -1588,7 +1593,7 @@ test.describe('Pushed Authorization Requests (PAR)', () => {
 
 	test('PAR endpoint accepts public client with PKCE', async ({ page }) => {
 		// The PAR test client is confidential by default, so make it public first.
-		await page.request.put(`/api/oidc/clients/${client.id}`, {
+		await page.request.put(`/api/admin/oidc/clients/${client.id}`, {
 			headers: { 'Content-Type': 'application/json' },
 			data: {
 				name: client.name,
@@ -1631,7 +1636,7 @@ test.describe('Pushed Authorization Requests (PAR)', () => {
 		request
 	}) => {
 		// Enable the PAR requirement on the client
-		await request.put(`/api/oidc/clients/${client.id}`, {
+		await request.put(`/api/admin/oidc/clients/${client.id}`, {
 			headers: { 'Content-Type': 'application/json' },
 			data: {
 				name: client.name,

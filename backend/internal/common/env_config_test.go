@@ -169,6 +169,25 @@ func TestParseEnvConfig(t *testing.T) {
 		assert.ErrorContains(t, err, "invalid proxy IP address or CIDR")
 	})
 
+	t.Run("should normalize allowed frame ancestors to origins", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("ALLOWED_FRAME_ANCESTORS", "HTTPS://Dashboard.Example.com/, http://localhost:8080")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, FrameAncestorsConfig{"https://dashboard.example.com", "http://localhost:8080"}, EnvConfig.AllowedFrameAncestors)
+	})
+
+	t.Run("should reject an allowed frame ancestor that isn't an origin", func(t *testing.T) {
+		for _, value := range []string{"dashboard.example.com", "*", "https://*.example.com", "https://example.com/dashboard", "https://example.com;report-uri", "https://example.com,", "javascript://example.com"} {
+			EnvConfig = defaultConfig()
+			t.Setenv("ALLOWED_FRAME_ANCESTORS", value)
+
+			err := parseAndValidateEnvConfig(t)
+			assert.ErrorContains(t, err, "invalid frame ancestor", value)
+		}
+	})
+
 	t.Run("should reject PROXY protocol with a UNIX socket", func(t *testing.T) {
 		EnvConfig = defaultConfig()
 		t.Setenv("PROXY_PROTOCOL", "true")
@@ -674,7 +693,7 @@ func TestIconLibraryConfig(t *testing.T) {
 		{name: "defaults to the selfh.st collection", wantURL: DefaultIconLibraryURL, wantEnabled: true},
 		{name: "empty value falls back to the default", value: new(""), wantURL: DefaultIconLibraryURL, wantEnabled: true},
 		{name: "custom URL without the trailing slash", value: new("http://192.168.1.10:4050/icons/"), wantURL: "http://192.168.1.10:4050/icons", wantEnabled: true},
-		{name: "disabled is case-insensitive", value: new("Disabled"), wantURL: IconLibraryDisabled, wantEnabled: false},
+		{name: "disabled is case-insensitive", value: new("Disabled"), wantURL: URLDisabled, wantEnabled: false},
 		{name: "rejects other schemes", value: new("ftp://mirror.example.com/icons"), wantErr: "ICON_LIBRARY_URL must be an HTTP or HTTPS URL"},
 		{name: "rejects values without a host", value: new("icons"), wantErr: "ICON_LIBRARY_URL must be an HTTP or HTTPS URL"},
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/claimmappingpolicy"
+	"github.com/pocket-id/pocket-id/backend/internal/httpserver"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
@@ -34,6 +35,7 @@ type authorizationPARTestCase struct {
 	multipart     bool
 	requestObject bool
 	malformed     bool
+	unpushed      url.Values
 }
 
 // fakeSessionAuthenticator signs every request in as a regular user, optionally one who still has to verify their email
@@ -62,8 +64,8 @@ func TestAuthorizationHandlerRedirectsAuthorizationErrors(t *testing.T) {
 		t.Helper()
 
 		router := gin.New()
-		authz.NewMiddleware(authenticator).Router(router.Group("/")).Use(handler.redirectAuthorizationErrors).Optional().
-			GET("/authorize", authz.AccountAuthorize, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+		authz.NewMiddleware(nil, authenticator).Router(router.Group("/")).Use(handler.redirectAuthorizationErrors).Optional().
+			GET("/authorize", authz.AccountAuthorize, httpserver.Endpoint{Handler: func(c *gin.Context) { c.Status(http.StatusNoContent) }})
 
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/authorize", nil))
@@ -99,6 +101,7 @@ func TestAuthorizationHandlerRequiresPAR(t *testing.T) {
 				{name: "empty body shadows PAR query", method: http.MethodPost, queryURI: fakeURI, bodyURI: []string{""}},
 				{name: "non-PAR body shadows PAR query", method: http.MethodPost, queryURI: fakeURI, bodyURI: []string{"not-a-par-uri"}},
 				{name: "valid PAR in query", method: http.MethodGet, queryURI: "stored", createPAR: true, wantCode: true},
+				{name: "unpushed parameters are ignored", method: http.MethodGet, queryURI: "stored", createPAR: true, wantCode: true, unpushed: url.Values{"max_age": {"1"}}},
 				{name: "valid PAR in body", method: http.MethodPost, bodyURI: []string{"stored"}, createPAR: true, wantCode: true},
 				{name: "valid body overrides invalid query", method: http.MethodPost, queryURI: fakeURI, bodyURI: []string{"stored"}, createPAR: true, wantCode: true},
 				{name: "empty body shadows stored PAR", method: http.MethodPost, queryURI: "stored", bodyURI: []string{""}, createPAR: true},
@@ -187,6 +190,9 @@ func testAuthorizationHandlerPAR(t *testing.T, clientType string, tt authorizati
 			uri = storedURI
 		}
 		query.Set("request_uri", uri)
+	}
+	for k, values := range tt.unpushed {
+		query[k] = values
 	}
 	for _, uri := range tt.bodyURI {
 		if uri == "stored" {

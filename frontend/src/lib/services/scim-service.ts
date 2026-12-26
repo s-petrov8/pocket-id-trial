@@ -1,13 +1,16 @@
 import type { ScimServiceProvider, ScimServiceProviderCreate } from '#lib/types/scim.type.ts';
 import APIService from './api-service';
+import { pathSegment } from '#lib/utils/path-segment-util.ts';
 
 class ScimService extends APIService {
 	syncServiceProvider = async (serviceProviderId: string) => {
-		return await this.api.post(`/scim/service-provider/${serviceProviderId}/sync`);
+		return await this.api.post(
+			`/admin/scim/service-provider/${pathSegment(serviceProviderId)}/sync`
+		);
 	};
 
 	createServiceProvider = async (serviceProvider: ScimServiceProviderCreate) => {
-		return (await this.api.post('/scim/service-provider', serviceProvider))
+		return (await this.api.post('/admin/scim/service-provider', serviceProvider))
 			.data as ScimServiceProvider;
 	};
 
@@ -15,12 +18,16 @@ class ScimService extends APIService {
 		serviceProviderId: string,
 		serviceProvider: ScimServiceProviderCreate
 	) => {
-		return (await this.api.put(`/scim/service-provider/${serviceProviderId}`, serviceProvider))
-			.data as ScimServiceProvider;
+		return (
+			await this.api.put(
+				`/admin/scim/service-provider/${pathSegment(serviceProviderId)}`,
+				serviceProvider
+			)
+		).data as ScimServiceProvider;
 	};
 
 	deleteServiceProvider = async (serviceProviderId: string) => {
-		await this.api.delete(`/scim/service-provider/${serviceProviderId}`);
+		await this.api.delete(`/admin/scim/service-provider/${pathSegment(serviceProviderId)}`);
 	};
 }
 

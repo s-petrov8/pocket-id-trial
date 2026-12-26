@@ -211,12 +211,8 @@ func (s *Store) StoreCIMDClient(ctx context.Context, resolved fosite.Client, _ *
 		// No back-channel logout tokens are sent here, which is safe only because CIMD clients cannot register a backchannel_logout_url today
 		// If that URL is ever mapped from the metadata document, resolve the notifications before this delete removes the rows
 		if revokeConsent {
-			err := s.dbFor(ctx).
-				Where("client_id = ?", client.ID).
-				Delete(&model.UserAuthorizedOidcClient{}).
-				Error
-			if err != nil {
-				return fmt.Errorf("failed to revoke consent after metadata change: %w", err)
+			if _, err := s.revokeClientGrants(ctx, client.ID); err != nil {
+				return err
 			}
 		}
 
@@ -246,6 +242,26 @@ func (s *Store) StoreCIMDClient(ctx context.Context, resolved fosite.Client, _ *
 	}
 
 	return stored, nil
+}
+
+// revokeClientGrants deletes every consent users gave to a client together with the tokens issued under it, and returns how many of both it deleted
+// The caller runs it in a transaction so a client never keeps tokens whose consent is gone
+func (s *Store) revokeClientGrants(ctx context.Context, clientID string) (int64, error) {
+	consents := s.dbFor(ctx).
+		Where("client_id = ?", clientID).
+		Delete(&model.UserAuthorizedOidcClient{})
+	if consents.Error != nil {
+		return 0, fmt.Errorf("failed to revoke the consent of the client: %w", consents.Error)
+	}
+
+	// Users revoke tokens through their consent, so the tokens issued under it must go with it
+	tokens := s.dbFor(ctx).
+		Where("client_id = ?", clientID).
+		Delete(&OAuth2Session{})
+	if tokens.Error != nil {
+		return 0, fmt.Errorf("failed to revoke the tokens of the client: %w", tokens.Error)
+	}
+	return consents.RowsAffected + tokens.RowsAffected, nil
 }
 
 // metadataClientChanges returns the names of security-relevant metadata fields that differ between the stored client and a freshly fetched one
@@ -425,9 +441,11 @@ func (s *Store) RotateRefreshToken(ctx context.Context, requestID string, refres
 // Satisfies fositeoauth2.TokenRevocationStorage
 
 func (s *Store) RevokeRefreshToken(ctx context.Context, requestID string) error {
+	// Only usable tokens need revoking, so replaying a spent code does not rewrite every refresh token the grant ever had
 	return s.dbFor(ctx).
 		Model(&OAuth2Session{}).
 		Where("kind = ? AND request_id = ?", sessionKindRefreshToken, requestID).
+		Where("active = ? OR rotated_at > ?", true, datatype.DateTime(time.Now().UTC().Add(-refreshTokenGracePeriod))).
 		Updates(map[string]any{"active": false, "rotated_at": nil}).
 		Error
 }
@@ -475,7 +493,7 @@ func (s *Store) findGrantRequestIDs(ctx context.Context, userID, clientID, idTok
 	var sessions []OAuth2Session
 	query := s.dbFor(ctx).
 		Select("request_id", "request_data").
-		Where("kind = ? OR (kind IN ? AND (active = ? OR rotated_at > ?))", sessionKindAccessToken, []string{sessionKindAuthorizeCode, sessionKindRefreshToken}, true, datatype.DateTime(time.Now().UTC().Add(-refreshTokenGracePeriod)))
+		Where("kind = ? OR (kind IN ? AND (active = ? OR rotated_at > ?))", sessionKindAccessToken, []string{sessionKindAuthorizeCode, sessionKindDeviceCode, sessionKindRefreshToken}, true, datatype.DateTime(time.Now().UTC().Add(-refreshTokenGracePeriod)))
 	if clientID != "" {
 		query = query.Where("client_id = ?", clientID)
 	}
@@ -638,6 +656,7 @@ func (s *Store) revokeRequestIDs(ctx context.Context, requestIDs []string) error
 	if err := s.dbFor(ctx).
 		Model(&OAuth2Session{}).
 		Where("kind = ? AND request_id IN ?", sessionKindRefreshToken, requestIDs).
+		Where("active = ? OR rotated_at > ?", true, datatype.DateTime(time.Now().UTC().Add(-refreshTokenGracePeriod))).
 		Updates(map[string]any{"active": false, "rotated_at": nil}).
 		Error; err != nil {
 		return err
@@ -646,7 +665,7 @@ func (s *Store) revokeRequestIDs(ctx context.Context, requestIDs []string) error
 	// A code that is not exchanged yet must not mint tokens for a revoked grant
 	if err := s.dbFor(ctx).
 		Model(&OAuth2Session{}).
-		Where("kind = ? AND request_id IN ?", sessionKindAuthorizeCode, requestIDs).
+		Where("kind IN ? AND request_id IN ?", []string{sessionKindAuthorizeCode, sessionKindDeviceCode}, requestIDs).
 		Update("active", false).
 		Error; err != nil {
 		return err
@@ -694,12 +713,20 @@ func (s *Store) CreateOpenIDConnectSession(ctx context.Context, authorizeCode st
 	return s.upsertSession(ctx, sessionKindOpenID, authorizeCode, requester, "", true, expiresAtKey)
 }
 
-func (s *Store) GetOpenIDConnectSession(ctx context.Context, authorizeCode string, _ fosite.Requester) (fosite.Requester, error) {
+func (s *Store) GetOpenIDConnectSession(ctx context.Context, authorizeCode string, requester fosite.Requester) (fosite.Requester, error) {
 	request, _, err := s.getRequesterSession(ctx, sessionKindOpenID, authorizeCode)
 	if errors.Is(err, fosite.ErrNotFound) {
 		return nil, openid.ErrNoSessionFound
 	}
-	return request, err
+	if err != nil {
+		return nil, err
+	}
+
+	// The token endpoint rebuilt the claims from the current user data, so the ID token must not carry the ones stored at approval
+	if current, ok := requester.GetSession().(*Session); ok {
+		request.GetSession().(*Session).IDTokenClaims().Extra = current.IDTokenClaims().Extra
+	}
+	return request, nil
 }
 
 func (s *Store) DeleteOpenIDConnectSession(ctx context.Context, authorizeCode string) error {

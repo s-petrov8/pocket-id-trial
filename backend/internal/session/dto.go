@@ -3,7 +3,7 @@ package session
 import (
 	"time"
 
-	userAgentParser "github.com/mileusna/useragent"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 )
 
 type sessionDto struct {
@@ -17,6 +17,7 @@ type sessionDto struct {
 	City                 string    `json:"city"`
 	AuthenticationMethod string    `json:"authenticationMethod"`
 	Current              bool      `json:"current"`
+	DeviceBound          bool      `json:"deviceBound"`
 	CreatedAt            time.Time `json:"createdAt"`
 	LastActiveAt         time.Time `json:"lastActiveAt"`
 	ExpiresAt            time.Time `json:"expiresAt"`
@@ -25,7 +26,7 @@ type sessionDto struct {
 func toSessionDtos(sessions []Session, currentSessionID string) []sessionDto {
 	dtos := make([]sessionDto, len(sessions))
 	for i, session := range sessions {
-		ua := userAgentParser.Parse(session.UserAgent)
+		ua := utils.ParseUserAgent(session.UserAgent)
 		deviceType := "desktop"
 		switch {
 		case ua.Tablet:
@@ -45,6 +46,7 @@ func toSessionDtos(sessions []Session, currentSessionID string) []sessionDto {
 			City:                 session.City,
 			AuthenticationMethod: session.AuthenticationMethod,
 			Current:              session.ID == currentSessionID,
+			DeviceBound:          session.BindingSecret != "",
 			CreatedAt:            session.CreatedAt,
 			LastActiveAt:         session.LastActiveAt,
 			ExpiresAt:            session.endsAt(),

@@ -22,7 +22,7 @@ import (
 const TokenLifetime = 24 * time.Hour
 
 type EmailSender interface {
-	SendEmailVerification(ctx context.Context, dbConfig *appconfig.AppConfigModel, userFullName, userEmail, verificationLink string) error
+	SendEmailVerification(ctx context.Context, dbConfig *appconfig.AppConfigModel, userFullName, userEmail string, userLocale *string, verificationLink string, expiration time.Duration) error
 }
 
 // SendLimiter limits how many verification emails one key, the user's ID, may trigger
@@ -72,6 +72,10 @@ func (s *Service) loadUser(ctx context.Context, userID string) (model.User, erro
 
 // Send emails a verification link for the user's current email
 func (s *Service) Send(ctx context.Context, dbConfig *appconfig.AppConfigModel, userID string) error {
+	if dbConfig.EmailVerification.String() == appconfig.EmailVerificationDisabled {
+		return apperror.EmailVerificationDisabled()
+	}
+
 	user, err := s.loadUser(ctx, userID)
 	if err != nil {
 		return err
@@ -176,7 +180,9 @@ func (s *Service) issue(ctx context.Context, dbConfig *appconfig.AppConfigModel,
 		dbConfig,
 		user.FullName(),
 		state.Email,
+		user.Locale,
 		s.appURL+"/verify-email?token="+token,
+		TokenLifetime,
 	)
 	if err != nil {
 		// If the email delivery fails, discard the token in the actor to avoid leaving a valid token in the system

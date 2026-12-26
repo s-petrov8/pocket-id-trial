@@ -10,8 +10,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 
+	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
+	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
@@ -19,7 +21,7 @@ import (
 )
 
 func TestGetReturnsUserGroupNotFound(t *testing.T) {
-	groupService := newService(testutils.NewDatabaseForTest(t), nil, nil, &fakeAuditLogger{})
+	groupService := newService(testutils.NewDatabaseForTest(t), nil, nil, &fakeAuditLogger{}, noPocketIDClients{})
 
 	_, err := groupService.Get(t.Context(), "missing-group")
 	require.True(t, apperror.IsCode(err, apperror.CodeNotFound))
@@ -29,7 +31,7 @@ func TestGetReturnsUserGroupNotFound(t *testing.T) {
 }
 
 func TestUserGroupListSearchMatchesFriendlyName(t *testing.T) {
-	groupService := newService(testutils.NewDatabaseForTest(t), nil, nil, &fakeAuditLogger{})
+	groupService := newService(testutils.NewDatabaseForTest(t), nil, nil, &fakeAuditLogger{}, noPocketIDClients{})
 
 	_, err := groupService.Create(t.Context(), dto.UserGroupCreateDto{
 		Name:         "qa_team",
@@ -60,7 +62,7 @@ func TestUserGroupListSearchMatchesFriendlyName(t *testing.T) {
 
 func TestChangeUsersKeepsConcurrentChanges(t *testing.T) {
 	testutils.ForEachDatabase(t, func(t *testing.T, db *gorm.DB) {
-		groupService := newService(db, nil, nil, &fakeAuditLogger{})
+		groupService := newService(db, nil, nil, &fakeAuditLogger{}, noPocketIDClients{})
 		group, err := groupService.Create(t.Context(), dto.UserGroupCreateDto{Name: "family", FriendlyName: "Family"}, auditlogs.Origin{})
 		require.NoError(t, err)
 
@@ -108,7 +110,7 @@ func (f *fakeAuditLogger) Record(_ context.Context, event auditlogs.Event, _ aud
 func TestMembershipAndClientChangesAreRecorded(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	auditLog := &fakeAuditLogger{}
-	groupService := newService(db, nil, nil, auditLog)
+	groupService := newService(db, nil, nil, auditLog, noPocketIDClients{})
 	leaver := model.User{Username: "leaver"}
 	joiner := model.User{Username: "joiner"}
 	require.NoError(t, db.Create(&leaver).Error)
@@ -128,4 +130,52 @@ func TestMembershipAndClientChangesAreRecorded(t *testing.T) {
 		{event: auditlogs.EventGroupMemberRemoved, userID: leaver.ID, data: auditlogs.Data{"groupName": "Family"}},
 		{event: auditlogs.EventClientGroupAdded, data: auditlogs.Data{"clientID": client.ID, "clientName": "Photos", "groupName": "Family"}},
 	}, auditLog.entries)
+}
+
+func TestUpdatesGroupWithThousandsOfMembers(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	groupService := newService(db, nil, nil, &fakeAuditLogger{}, noPocketIDClients{})
+	group, err := groupService.Create(t.Context(), dto.UserGroupCreateDto{Name: "staff", FriendlyName: "Staff"}, auditlogs.Origin{})
+	require.NoError(t, err)
+
+	users := make([]model.User, 2500)
+	for i := range users {
+		users[i] = model.User{Username: "user" + strconv.Itoa(i)}
+	}
+	require.NoError(t, db.CreateInBatches(&users, 500).Error)
+	userIDs := make([]string, len(users))
+	for i, user := range users {
+		userIDs[i] = user.ID
+	}
+
+	_, err = groupService.UpdateUsers(t.Context(), group.ID, userIDs, auditlogs.Origin{})
+	require.NoError(t, err)
+	_, err = groupService.Update(t.Context(), &appconfig.AppConfigModel{}, group.ID, dto.Replace(dto.UserGroupCreateDto{Name: "staff", FriendlyName: "All staff"}))
+	require.NoError(t, err)
+	_, err = groupService.UpdateAllowedOidcClient(t.Context(), group.ID, dto.UserGroupUpdateAllowedOidcClientsDto{}, auditlogs.Origin{})
+	require.NoError(t, err)
+
+	memberIDs, err := groupService.memberIDs(t.Context(), db, group.ID)
+	require.NoError(t, err)
+	require.ElementsMatch(t, userIDs, memberIDs)
+}
+
+func TestLdapSyncKeepsGroupNotes(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	groupService := newService(db, nil, nil, &fakeAuditLogger{}, noPocketIDClients{})
+	group, err := groupService.Create(t.Context(), dto.UserGroupCreateDto{Name: "staff", FriendlyName: "Staff", Notes: "Everyone on payroll"}, auditlogs.Origin{})
+	require.NoError(t, err)
+
+	// LDAP sends no notes, so a sync must not clear the ones an admin wrote
+	group, err = groupService.updateInternal(t.Context(), group.ID, dto.UserGroupCreateDto{Name: "staff", FriendlyName: "All staff"}, true, db, &appconfig.AppConfigModel{})
+	require.NoError(t, err)
+	require.Equal(t, "All staff", group.FriendlyName)
+	require.Equal(t, "Everyone on payroll", group.Notes)
+}
+
+// noPocketIDClients treats every client as one without access to Pocket ID's own API
+type noPocketIDClients struct{}
+
+func (noPocketIDClients) RequireAdminAccessForClients(context.Context, *gorm.DB, authz.Principal, ...string) error {
+	return nil
 }

@@ -12,9 +12,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/pocket-id/fosite"
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
+	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/claimmappingpolicy"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
@@ -64,6 +66,29 @@ func TestDeviceServiceAcceptRequiresReauthenticationTokenWhenClientRequiresIt(t 
 	err = service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, reauth.token, requestMeta{})
 	require.NoError(t, err)
 	require.Equal(t, 1, reauth.calls)
+}
+
+// TestDeviceServiceInfoIgnoresConsentAndSkipConsent guards that a prior consent or the client's skip-consent setting never changes what the device consent screen gets, since anyone may have started the device request
+func TestDeviceServiceInfoIgnoresConsentAndSkipConsent(t *testing.T) {
+	const (
+		userID   = "test-user"
+		clientID = "test-client"
+	)
+	service, store, _ := newTestDeviceService(t, clientID, userID, false, nil, nil)
+
+	// Describe and approve a first device code, which records the user's consent
+	userCode, _ := createTestDeviceCode(t, service, clientID, "openid email")
+	firstInfo, err := service.getDeviceCodeInfo(t.Context(), userCode, userID)
+	require.NoError(t, err)
+	require.NoError(t, service.acceptDeviceCode(t.Context(), userCode, userID, "phr", time.Now().UTC(), nil, "", requestMeta{}))
+	require.NoError(t, store.db.First(&model.UserAuthorizedOidcClient{}, "user_id = ? AND client_id = ?", userID, clientID).Error)
+
+	// A second device code for the now consented and skip-consent client is described exactly like the first one
+	require.NoError(t, store.db.Model(&model.OidcClient{}).Where("id = ?", clientID).Update("skip_consent", true).Error)
+	userCode, _ = createTestDeviceCode(t, service, clientID, "openid email")
+	secondInfo, err := service.getDeviceCodeInfo(t.Context(), userCode, userID)
+	require.NoError(t, err)
+	require.Equal(t, firstInfo, secondInfo)
 }
 
 func TestDeviceServiceCreatesUserCodeWithOAuthPrefix(t *testing.T) {
@@ -270,4 +295,43 @@ func newTestDeviceService(t *testing.T, clientID, userID string, requiresReauthe
 	service := newDeviceService(provider, store, provider.deviceStrategy, authorizationService, claimsService, &fakeAuditLogger{}, db)
 
 	return service, store, provider
+}
+
+func TestDeviceHandlerVerifyRequiresJSONBody(t *testing.T) {
+	const (
+		userID   = "test-user"
+		clientID = "test-client"
+	)
+	service, _, provider, userCode, deviceCode := newTestDeviceServiceWithCode(t, clientID, userID, false, nil)
+	handler := newDeviceHandler(provider, service)
+
+	verify := func(body string) (int, *gin.Error) {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/verify?code="+url.QueryEscape(userCode), strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		var handlerErr *gin.Error
+		router := gin.New()
+		router.POST("/verify", func(c *gin.Context) {
+			authz.SetPrincipal(c, &authz.Principal{Kind: authz.KindSession, UserID: userID, AuthenticationTime: time.Now().UTC()})
+			handler.verifyDeviceCode(c)
+			handlerErr = c.Errors.Last()
+		})
+		router.ServeHTTP(rec, req)
+		return rec.Code, handlerErr
+	}
+
+	// A forged POST that carries only the user code, like one smuggled through another endpoint's path, must not approve the device
+	_, ginErr := verify("")
+	require.NotNil(t, ginErr)
+	_, err := exchangeDeviceCode(t, provider, clientID, deviceCode)
+	require.ErrorIs(t, err, fosite.ErrAuthorizationPending)
+
+	// The device page always sends a JSON body, and an empty one still approves every requested scope
+	status, ginErr := verify("{}")
+	require.Nil(t, ginErr)
+	require.Equal(t, http.StatusNoContent, status)
+	_, err = exchangeDeviceCode(t, provider, clientID, deviceCode)
+	require.NoError(t, err)
 }

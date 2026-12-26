@@ -32,7 +32,7 @@ type sentVerificationEmail struct {
 	verificationLink string
 }
 
-func (s *testEmailSender) SendEmailVerification(_ context.Context, _ *appconfig.AppConfigModel, userFullName, userEmail, verificationLink string) error {
+func (s *testEmailSender) SendEmailVerification(_ context.Context, _ *appconfig.AppConfigModel, userFullName, userEmail string, _ *string, verificationLink string, _ time.Duration) error {
 	if s.err != nil {
 		return s.err
 	}
@@ -118,6 +118,16 @@ func TestSendBindsAddressAndReplacesOutstandingToken(t *testing.T) {
 	require.Equal(t, utils.CreateSha256Hash(secondToken), state.TokenHash)
 	require.NotEqual(t, firstToken, secondToken)
 	require.Len(t, emailSender.sent, 2)
+}
+
+func TestSendIsRejectedWhenVerificationIsDisabled(t *testing.T) {
+	emailSender := &testEmailSender{}
+	service, _, db := newServiceForTest(t, emailSender)
+	user := createTestUser(t, db, "user-disabled", "user@example.test")
+
+	err := service.Send(t.Context(), &appconfig.AppConfigModel{EmailVerification: appconfig.EmailVerificationDisabled}, user.ID)
+	require.True(t, apperror.IsCode(err, apperror.CodeEmailVerificationDisabled))
+	require.Empty(t, emailSender.sent)
 }
 
 func TestVerifyConsumesTokenAndMarksBoundAddressVerified(t *testing.T) {

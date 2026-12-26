@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func TestCIMDClientLimitsResponseHeaders(t *testing.T) {
 			// Use the production outbound transport and CIMD client construction
 			clients, err := outbound.New(&common.EnvConfigSchema{OutboundAllowedHostsClientMetadata: allowlist})
 			require.NoError(t, err)
-			resolver := newCIMDClientResolver(nil, cimdResolverConfig{transport: clients.Transport(outbound.PurposeClientMetadata)})
+			resolver := newCIMDClientResolver(&Store{}, cimdResolverConfig{transport: clients.Transport(outbound.PurposeClientMetadata)})
 			provider, ok := resolver.resolver.Fetcher.(fosite.CIMDSecureHTTPClientProvider)
 			require.True(t, ok)
 			client := provider.CIMDHTTPClient()
@@ -66,6 +67,21 @@ func TestCIMDClientLimitsResponseHeaders(t *testing.T) {
 	}
 }
 
+// A client ID the outbound policy blocks will never become reachable, so it must not be answered as a temporary failure that invites a retry
+func TestCIMDClientBlockedDestinationIsNotTemporary(t *testing.T) {
+	clients, err := outbound.New(&common.EnvConfigSchema{})
+	require.NoError(t, err)
+	store := NewStore(testutils.NewDatabaseForTest(t), nil)
+	resolver := newCIMDClientResolver(store, cimdResolverConfig{
+		getURLAllowlist: func() []string { return []string{"*"} },
+		transport:       clients.Transport(outbound.PurposeClientMetadata),
+	})
+
+	_, err = resolver.ResolveClient(t.Context(), "https://10.0.0.1/oauth/client", store.GetClient)
+	require.ErrorIs(t, err, fosite.ErrCIMDFetchRefused)
+	require.NotErrorIs(t, err, fosite.ErrCIMDTemporarilyUnavailable)
+}
+
 func TestBuildClientFromMetadata(t *testing.T) {
 	const id = "https://app.example.com/oauth/client"
 
@@ -77,7 +93,7 @@ func TestBuildClientFromMetadata(t *testing.T) {
 			PostLogoutRedirectURIs:  []string{"https://app.example.com/logout"},
 			TokenEndpointAuthMethod: "none",
 		}
-		c, err := buildClientFromMetadata(doc, id)
+		c, err := buildClientFromMetadata(doc, id, "")
 		require.NoError(t, err)
 		assert.Equal(t, id, c.ID)
 		assert.Equal(t, "Example App", c.Name)
@@ -92,14 +108,6 @@ func TestBuildClientFromMetadata(t *testing.T) {
 		assert.Equal(t, model.DefaultRefreshTokenDurationMinutes, c.RefreshTokenDurationMinutes)
 	})
 
-	t.Run("authenticated clients are rejected", func(t *testing.T) {
-		for _, m := range []string{"private_key_jwt", "client_secret_basic", "client_secret_post", "client_secret_jwt"} { //nolint:gosec // G101 false positive: authentication method names, not credentials
-			doc := &fosite.ClientMetadataDocument{ClientID: id, TokenEndpointAuthMethod: m}
-			_, err := buildClientFromMetadata(doc, id)
-			require.Errorf(t, err, "method %q", m)
-		}
-	})
-
 	t.Run("unsupported grant types are dropped", func(t *testing.T) {
 		doc := &fosite.ClientMetadataDocument{
 			ClientID:                id,
@@ -107,7 +115,7 @@ func TestBuildClientFromMetadata(t *testing.T) {
 			TokenEndpointAuthMethod: "none",
 			GrantTypes:              []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		}
-		c, err := buildClientFromMetadata(doc, id)
+		c, err := buildClientFromMetadata(doc, id, "")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"authorization_code", "refresh_token"}, []string(c.MetadataGrantTypes))
 	})
@@ -119,12 +127,12 @@ func TestBuildClientFromMetadata(t *testing.T) {
 			TokenEndpointAuthMethod: "none",
 			GrantTypes:              []string{"refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"},
 		}
-		_, err := buildClientFromMetadata(doc, id)
+		_, err := buildClientFromMetadata(doc, id, "")
 		require.ErrorIs(t, err, errInitiatingGrantRequired)
 	})
 
 	t.Run("name falls back to the client ID host", func(t *testing.T) {
-		c, err := buildClientFromMetadata(&fosite.ClientMetadataDocument{ClientID: id, TokenEndpointAuthMethod: "none"}, id)
+		c, err := buildClientFromMetadata(&fosite.ClientMetadataDocument{ClientID: id, TokenEndpointAuthMethod: "none"}, id, "")
 		require.NoError(t, err)
 		assert.Equal(t, "app.example.com", c.Name)
 	})
@@ -145,7 +153,8 @@ func TestCIMDPolicyValidate(t *testing.T) {
 		{name: "unsupported grant types are ignored", grantTypes: []string{"authorization_code", "refresh_token", "urn:ietf:params:oauth:grant-type:jwt-bearer"}},
 		{name: "client credentials cannot initiate authorization", grantTypes: []string{"client_credentials"}, wantError: "must enable"},
 		{name: "refresh token cannot initiate authorization", grantTypes: []string{"refresh_token"}, wantError: "must enable"},
-		{name: "implicit response is rejected", grantTypes: []string{"authorization_code"}, responseTypes: []string{"token"}, wantError: "unsupported response_type"},
+		{name: "unsupported response types are ignored", responseTypes: []string{"code", "token"}},
+		{name: "response types without code are rejected", responseTypes: []string{"token"}, wantError: "response type"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			err := policy.ValidateCIMDClient(t.Context(), &fosite.ClientMetadataDocument{
@@ -161,10 +170,42 @@ func TestCIMDPolicyValidate(t *testing.T) {
 		})
 	}
 
-	t.Run("omitted authentication method is rejected", func(t *testing.T) {
-		err := policy.ValidateCIMDClient(t.Context(), &fosite.ClientMetadataDocument{})
-		require.ErrorContains(t, err, "token_endpoint_auth_method")
-	})
+	for _, test := range []struct {
+		name      string
+		method    string
+		supported []string
+		wantError bool
+	}{
+		{name: "omitted authentication methods declare a public client"},
+		{name: "preferred private_key_jwt without a supported list is rejected", method: "private_key_jwt", wantError: true},
+		{name: "preferred private_key_jwt with none in the supported list is accepted", method: "private_key_jwt", supported: []string{"none", "private_key_jwt"}},
+		{name: "supported list without none is rejected", method: "none", supported: []string{"private_key_jwt"}, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := policy.ValidateCIMDClient(t.Context(), &fosite.ClientMetadataDocument{
+				TokenEndpointAuthMethod:           test.method,
+				TokenEndpointAuthMethodsSupported: test.supported,
+			})
+			if test.wantError {
+				require.ErrorContains(t, err, "token endpoint authentication method")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A client ID is the audience of the client's login tokens, so it must not be one an API accepts
+func TestCIMDPolicyRejectsAPIAudienceAsClientID(t *testing.T) {
+	const audience = "https://api.example.com/orders"
+	policy := cimdPolicy{
+		getURLAllowlist: func() []string { return []string{"*"} },
+		apiAccess:       userAccess(map[string][]string{audience: nil}),
+	}
+
+	require.ErrorContains(t, policy.AllowCIMDClient(t.Context(), audience), "audience of an API")
+	require.ErrorContains(t, policy.AllowCIMDClient(t.Context(), audience+"/"), "audience of an API")
+	require.NoError(t, policy.AllowCIMDClient(t.Context(), "https://app.example.com/oauth/client"))
 }
 
 func TestMetadataClientChanges(t *testing.T) {
@@ -395,17 +436,19 @@ func TestGetClient_MetadataDocument(t *testing.T) {
 		assert.False(t, stored.IsMetadataDocument())
 	})
 
-	t.Run("no-store metadata is rejected and not persisted", func(t *testing.T) {
+	// Clients are persisted, so a document that forbids caching is kept for the minimum lifetime instead of being refused
+	t.Run("no-store metadata is cached for the minimum lifetime", func(t *testing.T) {
 		resp := testutils.NewMockResponse(http.StatusOK, body) //nolint:bodyclose // mock response, no real body
 		resp.Header.Set("Cache-Control", "no-store")
 		s := newMetadataStore(t, map[string]*http.Response{id: resp})
 
 		_, err := s.GetClient(t.Context(), id)
-		require.ErrorIs(t, err, fosite.ErrInvalidClient)
+		require.NoError(t, err)
 
-		var count int64
-		require.NoError(t, s.db.Model(&model.OidcClient{}).Where("id = ?", id).Count(&count).Error)
-		assert.Zero(t, count)
+		stored, err := s.firstClientByID(t.Context(), id)
+		require.NoError(t, err)
+		require.NotNil(t, stored.MetadataExpiresAt)
+		assert.WithinDuration(t, time.Now().Add(time.Minute), stored.MetadataExpiresAt.ToTime(), 10*time.Second)
 	})
 
 	t.Run("private_key_jwt metadata is rejected and not persisted", func(t *testing.T) {
@@ -419,6 +462,23 @@ func TestGetClient_MetadataDocument(t *testing.T) {
 		var count int64
 		require.NoError(t, s.db.Model(&model.OidcClient{}).Where("id = ?", id).Count(&count).Error)
 		assert.Zero(t, count)
+	})
+
+	t.Run("ChatGPT's metadata resolves to a public client", func(t *testing.T) {
+		const chatGPTID = "https://chatgpt.com/oauth/client.json"
+		chatGPTBody := `{"client_id":"https://chatgpt.com/oauth/client.json","client_uri":"https://chatgpt.com/","redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"token_endpoint_auth_method":"private_key_jwt","token_endpoint_auth_methods_supported":["none","private_key_jwt"],"grant_types":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:jwt-bearer"],"response_types":["code"],"client_name":"ChatGPT","logo_uri":"https://persistent.oaistatic.com/sonic/misc/openai-logo.png","token_endpoint_auth_signing_alg":"RS256","jwks_uri":"https://chatgpt.com/oauth/jwks.json"}` //nolint:gosec // G101 false positive: authentication method names, not credentials
+		resp := testutils.NewMockResponse(http.StatusOK, chatGPTBody)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   //nolint:bodyclose // mock response, no real body
+		s := newMetadataStore(t, map[string]*http.Response{chatGPTID: resp})
+
+		_, err := s.GetClient(t.Context(), chatGPTID)
+		require.NoError(t, err)
+
+		stored, err := s.firstClientByID(t.Context(), chatGPTID)
+		require.NoError(t, err)
+		assert.Equal(t, "ChatGPT", stored.Name)
+		assert.True(t, stored.IsPublic)
+		assert.True(t, stored.PkceEnabled)
+		assert.Equal(t, []string{"authorization_code", "refresh_token"}, []string(stored.MetadataGrantTypes))
 	})
 
 	t.Run("disabled metadata client is refused without fetching but can be refreshed", func(t *testing.T) {
@@ -554,6 +614,7 @@ func TestGetClient_MetadataDocument(t *testing.T) {
 		require.NoError(t, s.db.Exec(
 			"INSERT INTO user_authorized_oidc_clients (client_id, user_id, scope, last_used_at) VALUES (?, ?, ?, ?)",
 			id, "user-1", "openid", time.Now()).Error)
+		require.NoError(t, s.CreateRefreshTokenSession(t.Context(), "refresh", "", newTestRequester("request", id, "user-1", "")))
 
 		_, err := s.GetClient(t.Context(), id)
 		require.NoError(t, err)
@@ -562,6 +623,36 @@ func TestGetClient_MetadataDocument(t *testing.T) {
 		require.NoError(t, s.db.Table("user_authorized_oidc_clients").
 			Where("client_id = ?", id).Count(&consent).Error)
 		assert.Zero(t, consent, "consent must not survive a redirect_uris change")
+		_, err = s.GetRefreshTokenSession(t.Context(), "refresh", nil)
+		require.ErrorIs(t, err, fosite.ErrNotFound, "tokens must not survive the consent they were issued under")
+	})
+
+	// A document that names another client ID means the URL no longer belongs to the client users consented to
+	t.Run("client_id mismatch revokes consent and tokens", func(t *testing.T) {
+		resp := testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://8.8.8.8/oauth/other"}`) //nolint:bodyclose // mock response, no real body
+		s := newMetadataStore(t, map[string]*http.Response{id: resp})
+
+		stale := datatype.DateTime(time.Now().Add(-time.Hour))
+		seed := model.OidcClient{
+			Base: model.Base{ID: id}, Name: "App", IsPublic: true, PkceEnabled: true,
+			ClientType:        model.OidcClientTypeCIMD,
+			MetadataExpiresAt: &stale,
+		}
+		require.NoError(t, s.db.Create(&seed).Error)
+		require.NoError(t, s.db.Exec(
+			"INSERT INTO user_authorized_oidc_clients (client_id, user_id, scope, last_used_at) VALUES (?, ?, ?, ?)",
+			id, "user-1", "openid", time.Now()).Error)
+		require.NoError(t, s.CreateRefreshTokenSession(t.Context(), "refresh", "", newTestRequester("request", id, "user-1", "")))
+
+		_, err := s.GetClient(t.Context(), id)
+		require.ErrorIs(t, err, fosite.ErrCIMDClientIDMismatch)
+
+		var consent int64
+		require.NoError(t, s.db.Table("user_authorized_oidc_clients").
+			Where("client_id = ?", id).Count(&consent).Error)
+		assert.Zero(t, consent)
+		_, err = s.GetRefreshTokenSession(t.Context(), "refresh", nil)
+		require.ErrorIs(t, err, fosite.ErrNotFound)
 	})
 
 	t.Run("failed consent revocation rolls back refreshed metadata", func(t *testing.T) {
@@ -600,13 +691,23 @@ func TestGetClient_MetadataDocument(t *testing.T) {
 }
 
 // Pocket ID matches administrator-registered callback URLs as wildcard patterns, so a self-asserted "*" would otherwise match every redirect URI in existence
+// A redirect URI on Pocket ID's own host would turn the form_post error response into a same-site form post to one of its endpoints
 func TestBuildClientFromMetadata_RejectsPatternRedirectURIs(t *testing.T) {
-	const id = "https://app.example.com/oauth/client"
+	const (
+		id     = "https://app.example.com/oauth/client"
+		issuer = "https://id.example.com"
+	)
 
 	unsupportedByPocketID := []string{
 		"*",
 		"https://*.example.com/cb",
 		"javascript:alert(1)",
+		"https://id.example.com/api/webauthn/logout",
+		"http://id.example.com/api/webauthn/logout",
+		"https://ID.example.com:8443/api/webauthn/logout",
+		"https://ｉd.example.com/api/webauthn/logout",
+		"https:/api/webauthn/logout",
+		"https:api/webauthn/logout",
 	}
 	for _, uri := range unsupportedByPocketID {
 		t.Run("redirect_uris "+uri, func(t *testing.T) {
@@ -615,7 +716,7 @@ func TestBuildClientFromMetadata_RejectsPatternRedirectURIs(t *testing.T) {
 				RedirectURIs:            []string{uri},
 				TokenEndpointAuthMethod: "none",
 			}
-			_, err := buildClientFromMetadata(doc, id)
+			_, err := buildClientFromMetadata(doc, id, issuer)
 			require.Error(t, err)
 		})
 	}
@@ -627,8 +728,13 @@ func TestBuildClientFromMetadata_RejectsPatternRedirectURIs(t *testing.T) {
 		PostLogoutRedirectURIs:  []string{"*"},
 		TokenEndpointAuthMethod: "none",
 	}
-	_, err := buildClientFromMetadata(doc, id)
+	_, err := buildClientFromMetadata(doc, id, issuer)
 	require.Error(t, err)
+
+	// Another host stays allowed
+	doc.PostLogoutRedirectURIs = []string{"https://app.example.com/logout"}
+	_, err = buildClientFromMetadata(doc, id, issuer)
+	require.NoError(t, err)
 }
 
 func TestMatchRedirectURI_MetadataClientExactMatchSucceeds(t *testing.T) {
@@ -689,7 +795,7 @@ func TestBuildClientFromMetadata_RecordsDeclaredCapabilities(t *testing.T) {
 			TokenEndpointAuthMethod: "none",
 			GrantTypes:              []string{"authorization_code", "refresh_token"},
 		}
-		client, err := buildClientFromMetadata(doc, id)
+		client, err := buildClientFromMetadata(doc, id, "")
 		require.NoError(t, err)
 		assert.Equal(t, datatype.StringList{"authorization_code", "refresh_token"}, client.MetadataGrantTypes)
 	})
@@ -700,7 +806,7 @@ func TestBuildClientFromMetadata_RecordsDeclaredCapabilities(t *testing.T) {
 			RedirectURIs:            []string{"https://app.example.com/cb"},
 			TokenEndpointAuthMethod: "none",
 		}
-		client, err := buildClientFromMetadata(doc, id)
+		client, err := buildClientFromMetadata(doc, id, "")
 		require.NoError(t, err)
 		assert.Equal(t, datatype.StringList{"authorization_code"}, client.MetadataGrantTypes)
 	})
@@ -756,9 +862,28 @@ func TestGetClient_HostileClientIDURLs(t *testing.T) {
 		"https://169.254.169.254/latest/meta-data", // cloud metadata
 	}
 
-	for _, id := range hostile {
+	// Respellings of an allowlisted URL would each become a client of their own, so they are refused even when a document claims them
+	respelled := []string{
+		"https://APP.example.com/oauth/client",      // host case
+		"HTTPS://app.example.com/oauth/client",      // scheme case
+		"https://app.example.com:443/oauth/client",  // default port
+		"https://app.example.com:/oauth/client",     // empty port
+		"https://app.example.com:0443/oauth/client", // leading-zero port
+	}
+
+	for _, id := range append(hostile, respelled...) {
 		t.Run(id, func(t *testing.T) {
 			s := newMetadataStore(t, nil)
+			if slices.Contains(respelled, id) {
+				// Any fetch gets a document that claims the respelled client ID, so only the client ID itself can be refused
+				body := `{"client_id":"` + id + `","client_name":"App","redirect_uris":["https://app/cb"],"token_endpoint_auth_method":"none"}`
+				s.resolver = newCIMDClientResolver(s.Store, cimdResolverConfig{
+					getURLAllowlist: func() []string { return []string{"*"} },
+					transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						return testutils.NewMockResponse(http.StatusOK, body), nil
+					}),
+				})
+			}
 			_, err := s.GetClient(t.Context(), id)
 			require.Error(t, err, "must not be accepted as a Client Identifier URL")
 
@@ -769,6 +894,28 @@ func TestGetClient_HostileClientIDURLs(t *testing.T) {
 	}
 }
 
+// A client stored under a respelled client ID before canonical spellings were required must stop resolving
+func TestGetClient_NonCanonicalCachedClientIsRefused(t *testing.T) {
+	const id = "https://APP.example.com/oauth/client"
+	s := newMetadataStore(t, nil)
+
+	fresh := datatype.DateTime(time.Now().Add(time.Hour))
+	require.NoError(t, s.db.Create(&model.OidcClient{
+		Base:              model.Base{ID: id},
+		Name:              "App",
+		IsPublic:          true,
+		PkceEnabled:       true,
+		ClientType:        model.OidcClientTypeCIMD,
+		MetadataExpiresAt: &fresh,
+	}).Error)
+
+	_, err := s.GetClient(t.Context(), id)
+	require.ErrorIs(t, err, fosite.ErrInvalidClient)
+
+	_, err = s.RefreshMetadataClient(t.Context(), id)
+	require.ErrorContains(t, err, "canonical form")
+}
+
 // Section 5.2 forbids caching error responses or invalid documents, and section 5 requires every non-200 status to be treated as an error
 func TestGetClient_MetadataFailuresAreNotPersisted(t *testing.T) {
 	const id = "https://8.8.8.8/oauth/client"
@@ -777,16 +924,17 @@ func TestGetClient_MetadataFailuresAreNotPersisted(t *testing.T) {
 		name     string
 		response *http.Response
 	}{
-		{"404", testutils.NewMockResponse(http.StatusNotFound, `{}`)},                                                                                               //nolint:bodyclose // mock
-		{"500", testutils.NewMockResponse(http.StatusInternalServerError, `{}`)},                                                                                    //nolint:bodyclose // mock
-		{"204", testutils.NewMockResponse(http.StatusNoContent, ``)},                                                                                                //nolint:bodyclose // mock
-		{"invalid JSON", testutils.NewMockResponse(http.StatusOK, `{not json`)},                                                                                     //nolint:bodyclose // mock
-		{"truncated JSON", testutils.NewMockResponse(http.StatusOK, `{"client_id":`)},                                                                               //nolint:bodyclose // mock
-		{"empty body", testutils.NewMockResponse(http.StatusOK, ``)},                                                                                                //nolint:bodyclose // mock
-		{"null body", testutils.NewMockResponse(http.StatusOK, `null`)},                                                                                             //nolint:bodyclose // mock
-		{"client_id mismatch", testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://evil/x"}`)},                                                          //nolint:bodyclose // mock
-		{"wrong client_id type", testutils.NewMockResponse(http.StatusOK, `{"client_id":123}`)},                                                                     //nolint:bodyclose // mock
-		{"oversize document", testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://8.8.8.8/oauth/client","padding":"`+strings.Repeat("a", 6*1024)+`"}`)}, //nolint:bodyclose // mock
+		{"404", testutils.NewMockResponse(http.StatusNotFound, `{}`)},                                                                                                       //nolint:bodyclose // mock
+		{"500", testutils.NewMockResponse(http.StatusInternalServerError, `{}`)},                                                                                            //nolint:bodyclose // mock
+		{"204", testutils.NewMockResponse(http.StatusNoContent, ``)},                                                                                                        //nolint:bodyclose // mock
+		{"invalid JSON", testutils.NewMockResponse(http.StatusOK, `{not json`)},                                                                                             //nolint:bodyclose // mock
+		{"truncated JSON", testutils.NewMockResponse(http.StatusOK, `{"client_id":`)},                                                                                       //nolint:bodyclose // mock
+		{"empty body", testutils.NewMockResponse(http.StatusOK, ``)},                                                                                                        //nolint:bodyclose // mock
+		{"null body", testutils.NewMockResponse(http.StatusOK, `null`)},                                                                                                     //nolint:bodyclose // mock
+		{"client_id mismatch", testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://evil/x"}`)},                                                                  //nolint:bodyclose // mock
+		{"empty grant_types", testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://8.8.8.8/oauth/client","redirect_uris":["https://app/cb"],"grant_types":[]}`)}, //nolint:bodyclose // mock
+		{"wrong client_id type", testutils.NewMockResponse(http.StatusOK, `{"client_id":123}`)},                                                                             //nolint:bodyclose // mock
+		{"oversize document", testutils.NewMockResponse(http.StatusOK, `{"client_id":"https://8.8.8.8/oauth/client","padding":"`+strings.Repeat("a", 6*1024)+`"}`)},         //nolint:bodyclose // mock
 	}
 
 	for _, tc := range cases {

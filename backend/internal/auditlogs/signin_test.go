@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 )
 
@@ -83,6 +85,22 @@ func TestSignInWithoutAddress(t *testing.T) {
 	require.False(t, second.Notify)
 }
 
+func TestSignInWithOverlongUserAgent(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	s := newService(db, nil, signInLocationResolver{}, nil, browserTokenStub{})
+	user := model.User{Base: model.Base{ID: "user"}, Username: "user"}
+	require.NoError(t, db.Create(&user).Error)
+	agent := "Mozilla/5.0 " + strings.Repeat("a", 10_000)
+
+	// The stored User-Agent is truncated and a repeated sign-in still matches it
+	first := s.CreateSignIn(t.Context(), EventSignIn, "192.0.2.1", agent, user.ID, "", db, appconfig.LoginNotificationIPAndUserAgent)
+	require.True(t, first.Notify)
+	require.Equal(t, utils.TruncateUserAgent(agent), first.AuditLog.UserAgent)
+	require.Len(t, first.AuditLog.UserAgent, 512)
+	second := s.CreateSignIn(t.Context(), EventSignIn, "192.0.2.1", agent, user.ID, "", db, appconfig.LoginNotificationIPAndUserAgent)
+	require.False(t, second.Notify)
+}
+
 func TestSignInAuditRollsBackWithLogin(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	s := newService(db, nil, signInLocationResolver{}, nil, browserTokenStub{})
@@ -108,7 +126,7 @@ func (c notificationConfig) GetConfig(context.Context) (*appconfig.AppConfigMode
 type loginNotification struct{ recipient, ip, method string }
 type loginNotificationSender struct{ sent chan loginNotification }
 
-func (s loginNotificationSender) SendNewLogin(_ context.Context, _ *appconfig.AppConfigModel, _, email, ip, _, _, _, method string, _ time.Time) error {
+func (s loginNotificationSender) SendNewLogin(_ context.Context, _ *appconfig.AppConfigModel, _, email string, _ *string, ip, _, _, _, method string, _ time.Time) error {
 	s.sent <- loginNotification{recipient: email, ip: ip, method: method}
 	return nil
 }
@@ -118,9 +136,9 @@ func TestSignInNotificationsForEveryMethod(t *testing.T) {
 		event  Event
 		method string
 	}{
-		{EventSignIn, "Passkey"},
-		{EventOneTimeAccessTokenSignIn, "One-time code"},
-		{EventRemoteSignIn, "Another device (QR code)"},
+		{EventSignIn, "sign_in_method_passkey"},
+		{EventOneTimeAccessTokenSignIn, "sign_in_method_one_time_code"},
+		{EventRemoteSignIn, "sign_in_method_another_device"},
 	} {
 		t.Run(tt.method, func(t *testing.T) {
 			db := testutils.NewDatabaseForTest(t)

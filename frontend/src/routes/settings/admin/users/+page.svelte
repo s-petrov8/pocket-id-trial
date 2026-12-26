@@ -75,7 +75,7 @@
 			[
 				['all', m.all()],
 				['admins', m.admins()],
-				['disabled', m.disabled()],
+				['disabled', m.user_disabled()],
 				['unverified', m.unverified()]
 			] as const
 		).filter(([value]) => value !== 'unverified' || verificationOn)
@@ -105,7 +105,7 @@
 
 	const countLine = $derived.by(() => {
 		if (scope === 'all' && !search.trim()) {
-			return counts.all === 1 ? m.users_count_one() : m.users_count({ count: counts.all });
+			return m.users_count({ count: counts.all });
 		}
 		return m.count_of_users({ count: shownCount, total: counts.all });
 	});
@@ -113,7 +113,7 @@
 	// Phones hide every column but the first, so its third line carries what they would have shown
 	function phoneMeta(user: User) {
 		const status = user.disabled
-			? m.disabled()
+			? m.user_disabled()
 			: !user.emailVerified && verificationOn
 				? m.unverified()
 				: undefined;
@@ -205,7 +205,7 @@
 {/snippet}
 
 {#snippet RoleCell({ item }: { item: User })}
-	{#if item.isAdmin}{m.admin()}{:else}<span class="text-fg-muted">{m.user()}</span>{/if}
+	{#if item.isAdmin}{m.admin()}{:else}<span class="text-fg-muted">{m.role_user()}</span>{/if}
 {/snippet}
 
 {#snippet StatusCell({ item }: { item: User })}
@@ -232,7 +232,7 @@
 	<OidcClientAvatar id={group.id} name={group.friendlyName} hasLogo={false} size={24} />
 	<span class="text-control text-fg min-w-0 flex-1 truncate font-medium">{group.friendlyName}</span>
 	<span class="text-caption text-fg-muted">
-		{group.userCount === 1 ? m.members_count_one() : m.members_count({ count: group.userCount })}
+		{m.members_count({ count: group.userCount })}
 	</span>
 {/snippet}
 
@@ -335,7 +335,7 @@
 						tableRef?.refresh();
 					}}
 				>
-					<Tabs.List aria-label={m.user_scopes()}>
+					<Tabs.List aria-label={m.user_filters()}>
 						{#each scopes as [value, label] (value)}
 							<Tabs.Trigger {value}>
 								{label}

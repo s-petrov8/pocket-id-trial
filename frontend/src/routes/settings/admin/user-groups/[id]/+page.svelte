@@ -4,13 +4,16 @@
 	import CustomClaimsInput from '#lib/components/form/custom-claims-input.svelte';
 	import OidcClientAvatar from '#lib/components/oidc-client-avatar.svelte';
 	import PageHeader from '#lib/components/page-header.svelte';
+	import SettingsCard from '#lib/components/settings-card.svelte';
 	import SettingsSection from '#lib/components/settings-section.svelte';
 	import { Badge } from '@pocket-id/ui/badge';
 	import { Button } from '@pocket-id/ui/button';
+	import { Textarea } from '@pocket-id/ui/textarea';
 	import * as DropdownMenu from '@pocket-id/ui/dropdown-menu';
 	import * as InputGroup from '@pocket-id/ui/input-group';
 	import HashTabs from '#lib/components/hash-tabs.svelte';
 	import * as Tabs from '@pocket-id/ui/tabs';
+	import { formatNames } from '#lib/utils/locale.util.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import CustomClaimService from '#lib/services/custom-claim-service.ts';
 	import UserGroupService from '#lib/services/user-group-service.ts';
@@ -35,7 +38,7 @@
 	import { backNavigate } from '../../users/navigate-back-util';
 	import UserAvatar from '../../users/user-avatar.svelte';
 	import UserStatus from '../../users/user-status.svelte';
-	import { groupNameSchema } from '../group-name-schema';
+	import { groupSchema } from '../group-schema';
 	import PickerDialog from '../picker-dialog.svelte';
 	import { confirmDeleteGroup } from '../user-group-actions';
 
@@ -54,11 +57,7 @@
 
 	const readOnly = $derived(!!group.ldapId && $appConfigStore.ldapEnabled);
 	const openClients = $derived(data.clients.filter((c) => !c.isGroupRestricted));
-	const memberCountLabel = $derived(
-		group.users.length === 1
-			? m.members_count_one()
-			: m.members_count({ count: group.users.length })
-	);
+	const memberCountLabel = $derived(m.members_count({ count: group.users.length }));
 	const filteredMembers = $derived.by(() => {
 		const query = memberSearch.trim().toLowerCase();
 		return group.users
@@ -66,9 +65,10 @@
 			.toSorted((a, b) => a.displayName.localeCompare(b.displayName));
 	});
 
-	const formStore = createForm(groupNameSchema, {
+	const formStore = createForm(groupSchema, {
 		friendlyName: group.friendlyName,
-		name: group.name
+		name: group.name,
+		notes: group.notes
 	});
 	const { inputs } = formStore;
 	trackFormChanges(
@@ -77,6 +77,7 @@
 			const saved = await userGroupService.update(group.id, values);
 			group.friendlyName = saved.friendlyName;
 			group.name = saved.name;
+			group.notes = saved.notes;
 		}
 	);
 
@@ -158,14 +159,7 @@
 		toast.success(m.group_id_copied());
 	}
 
-	// Long lists name the first few and count the rest, so the note stays short
-	const joinNames = (names: string[]) =>
-		names.length > 4
-			? m.names_and_last({
-					names: names.slice(0, 3).join(', '),
-					last: m.count_more({ count: names.length - 3 })
-				})
-			: m.names_and_last({ names: names.slice(0, -1).join(', '), last: names.at(-1)! });
+	const joinNames = (names: string[]) => formatNames(names, 4, (count) => m.count_more({ count }));
 </script>
 
 <svelte:head>
@@ -251,7 +245,7 @@
 		{/snippet}
 	</PageHeader>
 
-	<HashTabs bind:value={tab} class="gap-10">
+	<HashTabs bind:value={tab} class="gap-8">
 		<div class="flex shadow-[inset_0_-1px_0_var(--border)]">
 			<div class="scroll-fade-x min-w-0 [scrollbar-width:none] overflow-x-auto">
 				<Tabs.List variant="line" class="shadow-none max-sm:gap-4" aria-label={m.group_sections()}>
@@ -273,9 +267,9 @@
 			</div>
 		</div>
 
-		<Tabs.Content value="general">
-			<SettingsSection title={m.names()}>
-				<div class="flex max-w-100 flex-col gap-6 pt-4">
+		<Tabs.Content value="general" class="flex flex-col gap-4">
+			<SettingsCard title={m.names()}>
+				<div class="flex max-w-100 flex-col gap-6 py-4">
 					{#if readOnly}
 						<p class="text-caption text-fg-muted flex items-start gap-1.5">
 							<LockIcon class="mt-1 size-3 shrink-0" />
@@ -295,7 +289,21 @@
 						readonly={readOnly}
 					/>
 				</div>
-			</SettingsSection>
+			</SettingsCard>
+			<SettingsCard title={m.notes()}>
+				<div class="py-4">
+					<FormInput description={m.client_notes_description()} input={$inputs.notes}>
+						<Textarea
+							aria-label={m.notes()}
+							rows={4}
+							placeholder={m.group_notes_placeholder()}
+							aria-invalid={!!$inputs.notes.error}
+							readonly={readOnly}
+							bind:value={$inputs.notes.value}
+						/>
+					</FormInput>
+				</div>
+			</SettingsCard>
 		</Tabs.Content>
 
 		<Tabs.Content value="members">
@@ -474,11 +482,6 @@
 	}}
 	exclude={group.allowedOidcClients.map((c) => c.id)}
 	row={ClientRow}
-	confirmLabel={(n) =>
-		n === 0
-			? m.allow_clients()
-			: n === 1
-				? m.allow_one_client()
-				: m.allow_count_clients({ count: n })}
+	confirmLabel={(n) => (n === 0 ? m.allow_clients() : m.allow_count_clients({ count: n }))}
 	onConfirm={allowClients}
 />
