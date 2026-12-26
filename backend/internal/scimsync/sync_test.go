@@ -150,7 +150,7 @@ func TestSyncCreatesCompliantUsersBeforeGroups(t *testing.T) {
 	assert.Equal(t, "Example", remoteAlice.Name.FamilyName)
 	assert.Equal(t, alice.DisplayName, remoteAlice.Display)
 	assert.True(t, remoteAlice.Active)
-	require.Equal(t, []ScimEmail{{Value: aliceEmail, Primary: true}}, remoteAlice.Emails)
+	require.Equal(t, []ScimEmail{{Value: aliceEmail, Type: "work", Primary: true}}, remoteAlice.Emails)
 
 	remoteBob := resourceByExternalID(bob.ID, users)
 	require.NotNil(t, remoteBob)
@@ -184,6 +184,23 @@ func TestSyncSkipsDisabledClient(t *testing.T) {
 	fixture.requireLastSynced(t, false)
 }
 
+func TestSyncSkipsGroups(t *testing.T) {
+	fixture := newSCIMSyncFixture(t, false)
+	alice := fixture.createUser(t, "user-alice", "alice", nil, false)
+	fixture.createGroup(t, "group-engineering", "engineering", alice)
+	fixture.transport.groups["remote-group"] = ScimGroup{ScimResourceData: ScimResourceData{ID: "remote-group", ExternalID: "group-removed"}}
+	require.NoError(t, fixture.db.Model(&fixture.provider).Update("skip_groups", true).Error)
+
+	require.NoError(t, fixture.service.SyncServiceProvider(t.Context(), fixture.provider.ID))
+
+	// The provider may not know the Groups resource type at all, so even listing them would fail the sync
+	require.Len(t, fixture.transport.usersSnapshot(), 1)
+	for _, request := range fixture.transport.requestsSnapshot() {
+		assert.NotContains(t, request.path, "/Groups")
+	}
+	fixture.requireLastSynced(t, true)
+}
+
 func TestSyncUpdatesExistingUsersAndGroupsWithPUT(t *testing.T) {
 	fixture := newSCIMSyncFixture(t, false)
 	email := "updated@example.com"
@@ -208,7 +225,7 @@ func TestSyncUpdatesExistingUsersAndGroupsWithPUT(t *testing.T) {
 	assert.Equal(t, user.Username, remoteUser.UserName)
 	assert.Equal(t, user.DisplayName, remoteUser.Display)
 	assert.True(t, remoteUser.Active)
-	require.Equal(t, []ScimEmail{{Value: email, Primary: true}}, remoteUser.Emails)
+	require.Equal(t, []ScimEmail{{Value: email, Type: "work", Primary: true}}, remoteUser.Emails)
 
 	remoteGroup := fixture.transport.group("remote-group")
 	require.NotNil(t, remoteGroup)
@@ -326,7 +343,8 @@ func TestSyncRestrictedClientDeletesDisallowedResources(t *testing.T) {
 
 func TestSyncSkipsUpToDateResourcesAndPaginates(t *testing.T) {
 	fixture := newSCIMSyncFixture(t, false)
-	alice := fixture.createUser(t, "user-alice", "alice", nil, false)
+	aliceEmail := "alice@example.com"
+	alice := fixture.createUser(t, "user-alice", "alice", &aliceEmail, false)
 	bob := fixture.createUser(t, "user-bob", "bob", nil, false)
 	group := fixture.createGroup(t, "group-team", "team", alice, bob)
 	remoteModified := time.Now().Add(time.Hour)
@@ -338,6 +356,8 @@ func TestSyncSkipsUpToDateResourcesAndPaginates(t *testing.T) {
 		Name:             &ScimName{GivenName: alice.FirstName, FamilyName: alice.LastName},
 		Display:          alice.DisplayName,
 		Active:           true,
+		// A provider may store the address under another type than the one it was sent with
+		Emails: []ScimEmail{{Value: aliceEmail, Type: "other", Primary: true}},
 	})
 	fixture.transport.seedUser(ScimUser{
 		ScimResourceData: remoteResourceData("remote-bob", bob.ID, scimUserSchema, "User", remoteModified),
@@ -1138,4 +1158,27 @@ func TestListScimResourcesStopsAtBodyLimit(t *testing.T) {
 	_, err := listScimResources[ScimUser](fixture.service, t.Context(), fixture.provider, "/Users")
 	require.ErrorContains(t, err, "SCIM listing exceeds")
 	assert.LessOrEqual(t, requests, scimBodyLimit>>20+1)
+}
+
+// Empty resources cost far more memory than their JSON, so the byte budget alone doesn't bound a listing
+func TestListScimResourcesCapsResourceCount(t *testing.T) {
+	list := func(t *testing.T, pageSize int) error {
+		fixture := newSCIMSyncFixture(t, false)
+		fixture.service.httpClient = &http.Client{Transport: scimTransportFunc(func(req *http.Request) (*http.Response, error) {
+			return mockSCIMJSONResponse(req, http.StatusOK, ScimListResponse[ScimUser]{
+				Resources:    make([]ScimUser, pageSize),
+				TotalResults: 1_000_000_000,
+			}), nil
+		})}
+		_, err := listScimResources[ScimUser](fixture.service, t.Context(), fixture.provider, "/Users")
+		return err
+	}
+
+	t.Run("rejects a page larger than requested", func(t *testing.T) {
+		require.ErrorContains(t, list(t, scimPageSize+1), "resources on a page")
+	})
+
+	t.Run("rejects a listing with too many resources", func(t *testing.T) {
+		require.ErrorContains(t, list(t, scimPageSize), "SCIM listing exceeds 250000 resources")
+	})
 }

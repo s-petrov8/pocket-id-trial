@@ -47,7 +47,7 @@ type UserCreateDto struct {
 	LastName      string   `json:"lastName" binding:"max=50" unorm:"nfc"`
 	DisplayName   string   `json:"displayName" binding:"max=100" unorm:"nfc"`
 	IsAdmin       bool     `json:"isAdmin"`
-	Locale        *string  `json:"locale"`
+	Locale        *string  `json:"locale" binding:"omitempty,locale"`
 	Disabled      bool     `json:"disabled"`
 	UserGroupIds  []string `json:"userGroupIds"`
 	LdapID        string   `json:"-"`
@@ -65,10 +65,11 @@ func (u UserCreateDto) Validate() error {
 }
 
 type UserPreferencesDto struct {
-	SignInNotifications string   `json:"signInNotifications" binding:"required,oneof=disabled always unrecognizedBrowser"`
-	APIKeyExpiryEmails  bool     `json:"apiKeyExpiryEmails"`
-	EmailLoginCodes     *bool    `json:"emailLoginCodes"`
-	PinnedApps          []string `json:"pinnedApps" binding:"required,max=100,dive,max=128"`
+	SignInNotifications              string             `json:"signInNotifications" binding:"required,oneof=disabled always unrecognizedBrowser"`
+	APIKeyExpiryEmails               bool               `json:"apiKeyExpiryEmails"`
+	EmailLoginCodes                  *bool              `json:"emailLoginCodes"`
+	PinnedApps                       []string           `json:"pinnedApps" binding:"required,max=100,dive,max=128"`
+	BackupPasskeyReminderDismissedAt *datatype.DateTime `json:"backupPasskeyReminderDismissedAt"`
 }
 
 type EmailVerificationDto struct {

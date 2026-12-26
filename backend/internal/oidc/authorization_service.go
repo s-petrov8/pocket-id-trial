@@ -89,6 +89,14 @@ type authorizationResult struct {
 	RequiresInteraction bool
 	InteractionID       string
 	Session             *Session
+	// EndSession asks the caller to sign the user out once the grant is issued, see signedInOnlyFor
+	EndSession bool
+}
+
+// signedInOnlyFor reports whether the user signed in only to grant a request made at requestedAt, because the session started after it and the user chose not to stay signed in
+// Such a session ends once the request is granted, so a shared computer is not left signed in to Pocket ID
+func signedInOnlyFor(sessionRemembered bool, authenticationTime, requestedAt time.Time) bool {
+	return !sessionRemembered && authenticationTime.After(requestedAt)
 }
 
 type promptValues []string
@@ -116,6 +124,7 @@ type authorizeInput struct {
 	sessionID                     string
 	authenticationMethod          string
 	authenticationTime            time.Time
+	sessionRemembered             bool
 	requester                     fosite.AuthorizeRequester
 	hasPushedAuthorizationRequest bool
 	interactionID                 string
@@ -225,7 +234,7 @@ func (s *authorizationService) authorize(ctx context.Context, input authorizeInp
 		}
 
 		// Build the token claims inside the transaction so they see the same data as the grant
-		claimsSource, txErr := s.claimsService.loadUserClaimsSource(ctx, result.Session.Subject, client.GetID())
+		claimsSource, txErr := s.claimsService.loadUserClaimsSource(ctx, result.Session.Subject, client.Client)
 		if txErr != nil {
 			return txErr
 		}
@@ -319,6 +328,12 @@ func (s *authorizationService) authorizeAuthenticated(ctx context.Context, req a
 
 	session := s.buildAuthorizedSession(req, interactionSession, authenticationTime)
 
+	// A session that ends with this grant must not take the grant with it, so the grant is not tied to a session, like a device grant
+	endSession := interactionSession != nil && signedInOnlyFor(req.sessionRemembered, req.authenticationTime, interactionSession.RequestedAt.ToTime())
+	if endSession {
+		session.SessionID = ""
+	}
+
 	grantResourceIndicator(req.requester, audience, grantedScopes)
 
 	authorizationEvent := auditlogs.EventClientAuthorization
@@ -329,7 +344,7 @@ func (s *authorizationService) authorizeAuthenticated(ctx context.Context, req a
 		s.auditLog.Create(ctx, authorizationEvent, req.meta.IPAddress, req.meta.UserAgent, req.userID, auditlogs.Data{"clientID": req.client.ID, "clientName": req.client.Name}, dbFromContext(ctx, s.db))
 	}
 
-	return authorizationResult{Session: session}, nil
+	return authorizationResult{Session: session, EndSession: endSession}, nil
 }
 
 func flagPkceSupportedClient(ctx context.Context, clientID string, tx *gorm.DB) error {
@@ -491,6 +506,15 @@ func (r interactionRequirements) any() bool {
 }
 
 func (s *authorizationService) createInteractionSession(ctx context.Context, requester fosite.AuthorizeRequester, requestParams map[string]string, sessionID string, requirements interactionRequirements) (InteractionSession, error) {
+	// Anyone can start an interaction, which keeps its parameters for an hour, so they are bounded like the URL most proxies accept
+	var size int
+	for key, value := range requestParams {
+		size += len(key) + len(value)
+	}
+	if size > maxInteractionParametersSize {
+		return InteractionSession{}, fosite.ErrInvalidRequest.WithHint("The authorization request is too large.")
+	}
+
 	parameters := make(map[string]string, len(requestParams))
 	maps.Copy(parameters, requestParams)
 

@@ -29,6 +29,7 @@ const (
 	PurposeBackchannelLogout Purpose = "backchannel_logout"
 	PurposeFederatedJWKS     Purpose = "federated_jwks"
 	PurposeLDAPPicture       Purpose = "ldap_picture"
+	PurposeApplicationImage  Purpose = "application_image"
 )
 
 var AllPurposes = []Purpose{
@@ -38,6 +39,7 @@ var AllPurposes = []Purpose{
 	PurposeBackchannelLogout,
 	PurposeFederatedJWKS,
 	PurposeLDAPPicture,
+	PurposeApplicationImage,
 }
 
 func (p Purpose) EnvVar() string {
@@ -58,6 +60,8 @@ func (p Purpose) allowlist(config *common.EnvConfigSchema) string {
 		return config.OutboundAllowedHostsFederatedJWKS
 	case PurposeLDAPPicture:
 		return config.OutboundAllowedHostsLDAPPicture
+	case PurposeApplicationImage:
+		return config.OutboundAllowedHostsApplicationImage
 	default:
 		return ""
 	}
@@ -107,15 +111,23 @@ func New(config *common.EnvConfigSchema) (*Clients, error) {
 		c.transports[purpose] = transport
 		c.clients[purpose] = &http.Client{Transport: otelhttp.NewTransport(transport), Timeout: requestTimeout}
 
-		// SCIM providers with a self-signed certificate get a second client under the same allowlist that accepts any certificate
 		if purpose == PurposeSCIM {
+			// A SCIM provider could otherwise redirect a write with its bearer token to a host on the allowed local network
+			c.clients[purpose].CheckRedirect = refuseRedirect
+
+			// SCIM providers with a self-signed certificate get a second client under the same allowlist that accepts any certificate
 			insecure := http.DefaultTransport.(*http.Transport).Clone()      //nolint:forcetypeassert // The default transport is always an *http.Transport
 			insecure.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // Admins opt into this per SCIM provider
-			c.scimSkipCertVerify = &http.Client{Transport: otelhttp.NewTransport(NewTransport(insecure, purpose, policy)), Timeout: requestTimeout}
+			c.scimSkipCertVerify = &http.Client{Transport: otelhttp.NewTransport(NewTransport(insecure, purpose, policy)), Timeout: requestTimeout, CheckRedirect: refuseRedirect}
 		}
 	}
 
 	return c, nil
+}
+
+// refuseRedirect returns a redirect response to the caller instead of following it
+func refuseRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // Client returns the guarded HTTP client for the purpose, instrumented with OpenTelemetry

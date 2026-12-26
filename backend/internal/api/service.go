@@ -27,7 +27,7 @@ import (
 // A custom API permission must not reuse one, otherwise its scope string would collide with a standard OIDC scope or claim
 func isPermissionKeyReserved(key string) bool {
 	switch strings.ToLower(key) {
-	case "openid", "profile", "email", "email_verified", "groups", "offline_access":
+	case "openid", "profile", "email", "email_verified", "groups", "client_groups", "offline_access":
 		return true
 	default:
 		return false
@@ -111,27 +111,60 @@ func (s *Service) Get(ctx context.Context, tx *gorm.DB, id string) (api API, err
 }
 
 func (s *Service) Create(ctx context.Context, input apiCreateDto) (api API, err error) {
-	// Store one canonical resource identifier so trailing-slash variants cannot create separate audiences
-	input.Resource = strings.TrimRight(input.Resource, "/")
+	tx := s.db.Begin()
+	defer func() {
+		tx.Rollback()
+	}()
 
-	if isReservedAudience(input.Resource, s.issuer) {
-		return API{}, apperror.InvalidField("resource", "reserved", "is reserved by Pocket ID and cannot be used for a custom API")
+	resource, err := s.checkResource(ctx, tx, input.Resource)
+	if err != nil {
+		return API{}, err
 	}
 
 	api = API{
 		Name:     input.Name,
-		Audience: input.Resource,
+		Audience: resource,
+	}
+	err = tx.WithContext(ctx).Create(&api).Error
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return API{}, apperror.AlreadyInUse("resource")
+	}
+	if err != nil {
+		return API{}, err
 	}
 
-	err = s.db.WithContext(ctx).Create(&api).Error
-	if err != nil {
-		if errors.Is(err, gorm.ErrDuplicatedKey) {
-			return API{}, apperror.AlreadyInUse("resource")
-		}
+	// Grants and consents a former API with this resource left behind must not carry over to the new one
+	if err = oidc.RetireAudience(ctx, tx, resource, ""); err != nil {
+		return API{}, err
+	}
+
+	if err = tx.Commit().Error; err != nil {
 		return API{}, err
 	}
 
 	return api, nil
+}
+
+// checkResource returns the canonical form of a resource a custom API wants to claim, or an error when it may not
+func (s *Service) checkResource(ctx context.Context, db *gorm.DB, resource string) (string, error) {
+	// Store one canonical resource identifier so trailing-slash variants cannot create separate audiences
+	resource = strings.TrimRight(resource, "/")
+
+	if isReservedAudience(resource, s.issuer) {
+		return "", apperror.InvalidField("resource", "reserved", "is reserved by Pocket ID and cannot be used for a custom API")
+	}
+
+	// A client's login tokens carry its ID as their audience, so an API on that ID would accept them without an API grant
+	var clients int64
+	err := db.WithContext(ctx).Model(&model.Client{}).Where("RTRIM(id, '/') = ?", resource).Count(&clients).Error
+	if err != nil {
+		return "", fmt.Errorf("failed to check the client IDs: %w", err)
+	}
+	if clients > 0 {
+		return "", apperror.InvalidField("resource", "clientID", "must not be the ID of a client")
+	}
+
+	return resource, nil
 }
 
 func (s *Service) Update(ctx context.Context, id string, update dto.Update[apiUpdateDto]) (api API, err error) {
@@ -154,13 +187,38 @@ func (s *Service) Update(ctx context.Context, id string, update dto.Update[apiUp
 		return API{}, err
 	}
 
+	// A changed resource is checked like a new one, because the API gives up its old audience
+	previousResource := api.Audience
+	resource := strings.TrimRight(input.Resource, "/")
+	if resource != previousResource {
+		resource, err = s.checkResource(ctx, tx, resource)
+		if err != nil {
+			return API{}, err
+		}
+	}
+
 	api.Name = input.Name
+	api.Audience = resource
 	api.AccessTokenSigningAlg = input.AccessTokenSigningAlg
 	api.UpdatedAt = new(datatype.DateTime(time.Now()))
 
 	err = tx.WithContext(ctx).Save(&api).Error
+	if errors.Is(err, gorm.ErrDuplicatedKey) {
+		return API{}, apperror.AlreadyInUse("resource")
+	}
 	if err != nil {
 		return API{}, err
+	}
+
+	// Tokens issued for the old resource name an audience the API no longer answers to, so their grants end while the consents follow the API
+	// Whatever a former API with the new resource left behind is cleared first, so it doesn't carry over
+	if resource != previousResource {
+		if err = oidc.RetireAudience(ctx, tx, resource, ""); err != nil {
+			return API{}, err
+		}
+		if err = oidc.RetireAudience(ctx, tx, previousResource, resource); err != nil {
+			return API{}, err
+		}
 	}
 
 	if err = tx.Commit().Error; err != nil {
@@ -189,6 +247,11 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	}
 
 	if err = tx.WithContext(ctx).Delete(&API{}, "id = ?", id).Error; err != nil {
+		return err
+	}
+
+	// End the grants and drop the consents of the API, so an API that later claims its resource inherits neither
+	if err = oidc.RetireAudience(ctx, tx, api.Audience, ""); err != nil {
 		return err
 	}
 
@@ -353,12 +416,10 @@ func (s *Service) ChangeCIMDAccess(ctx context.Context, id string, change func(c
 		return API{}, err
 	}
 
-	// Keep only permission IDs that belong to this API; ignore anything else
-	selected := make([]string, 0, len(input.PermissionIDs))
-	for _, permission := range api.Permissions {
-		if slices.Contains(input.PermissionIDs, permission.ID) {
-			selected = append(selected, permission.ID)
-		}
+	// Reject a permission of another API before anything is written, so a success always means the whole selection was stored
+	err = checkPermissionIDs("permissionIds", api.Permissions, input.PermissionIDs)
+	if err != nil {
+		return API{}, err
 	}
 
 	// Clear the flag on all permissions first, then set it on the selected ones
@@ -371,10 +432,10 @@ func (s *Service) ChangeCIMDAccess(ctx context.Context, id string, change func(c
 		return API{}, err
 	}
 
-	if len(selected) > 0 {
+	if len(input.PermissionIDs) > 0 {
 		err = tx.WithContext(ctx).
 			Model(&Permission{}).
-			Where("api_id = ? AND id IN ?", api.ID, selected).
+			Where("api_id = ? AND id IN ?", api.ID, input.PermissionIDs).
 			Update("allowed_for_cimd_clients", true).
 			Error
 		if err != nil {
@@ -784,7 +845,7 @@ func (s *Service) SetAPIClientAccess(ctx context.Context, apiID, clientID string
 }
 
 // ChangeAPIClientAccess computes a single client's grants on one API from its current grants on the locked API, leaving whatever it was granted on other APIs untouched
-// Permission IDs that do not belong to this API are ignored, and a permission implies access for its subject type
+// A grant the client can't hold is rejected as a whole instead of being applied in part, and a permission implies access for its subject type
 func (s *Service) ChangeAPIClientAccess(ctx context.Context, apiID, clientID string, change func(api API, current APIClientGrant) (APIClientGrant, error)) (applied APIClientGrant, err error) {
 	tx := s.db.Begin()
 	defer func() {
@@ -795,7 +856,8 @@ func (s *Service) ChangeAPIClientAccess(ctx context.Context, apiID, clientID str
 	if err != nil {
 		return APIClientGrant{}, err
 	}
-	client, err := loadClient(ctx, tx, clientID)
+	// Lock the client as well, so it can't become public while a grant for the client itself is written
+	client, err := loadClient(ctx, tx.Clauses(clause.Locking{Strength: "SHARE"}), clientID)
 	if err != nil {
 		return APIClientGrant{}, err
 	}
@@ -811,23 +873,32 @@ func (s *Service) ChangeAPIClientAccess(ctx context.Context, apiID, clientID str
 		return APIClientGrant{}, err
 	}
 
-	applied.UserDelegatedPermissionIDs = intersectIDs(permissionIDs, grant.UserDelegatedPermissionIDs)
+	// Reject a permission of another API before anything is written, so a success always means the whole grant was stored
+	err = checkPermissionIDs("userDelegatedPermissionIds", api.Permissions, grant.UserDelegatedPermissionIDs)
+	if err != nil {
+		return APIClientGrant{}, err
+	}
+	err = checkPermissionIDs("clientPermissionIds", api.Permissions, grant.ClientPermissionIDs)
+	if err != nil {
+		return APIClientGrant{}, err
+	}
+
+	// A public client can't use the client credentials grant, so a grant for the client itself could never produce a token
+	if client.IsPublic && (grant.ClientAccess || len(grant.ClientPermissionIDs) > 0) {
+		return APIClientGrant{}, apperror.InvalidField("clientAccess", "public_client", "can't be granted to a public client, which can't act as itself")
+	}
+
 	// A client acting as itself has no account, so on Pocket ID's own API it can only be granted admin scopes
-	clientPermissionIDs := permissionIDs
 	if api.ID == BuiltInAPIID {
-		clientPermissionIDs = nil
 		for _, permission := range api.Permissions {
-			if authz.Scope(permission.Key).GrantableTo(authz.KindOAuthClient) {
-				clientPermissionIDs = append(clientPermissionIDs, permission.ID)
+			if slices.Contains(grant.ClientPermissionIDs, permission.ID) && !authz.Scope(permission.Key).GrantableTo(authz.KindOAuthClient) {
+				return APIClientGrant{}, apperror.InvalidField("clientPermissionIds", "not_grantable", fmt.Sprintf("contains %q, which a client can't hold when it acts as itself", permission.Key))
 			}
 		}
 	}
-	applied.ClientPermissionIDs = intersectIDs(clientPermissionIDs, grant.ClientPermissionIDs)
-	// A public client can't use the client credentials grant, so drop any client-subject grant that could never produce a token
-	if client.IsPublic {
-		grant.ClientAccess = false
-		applied.ClientPermissionIDs = nil
-	}
+
+	applied.UserDelegatedPermissionIDs = intersectIDs(permissionIDs, grant.UserDelegatedPermissionIDs)
+	applied.ClientPermissionIDs = intersectIDs(permissionIDs, grant.ClientPermissionIDs)
 	applied.UserDelegatedAccess = grant.UserDelegatedAccess || len(applied.UserDelegatedPermissionIDs) > 0
 	applied.ClientAccess = grant.ClientAccess || len(applied.ClientPermissionIDs) > 0
 
@@ -937,6 +1008,16 @@ func orEmptyIDs(ids []string) []string {
 		return []string{}
 	}
 	return ids
+}
+
+// checkPermissionIDs rejects an ID that is not a permission of the API, naming the request field it came from
+func checkPermissionIDs(field string, permissions []Permission, ids []string) error {
+	for _, id := range ids {
+		if !slices.ContainsFunc(permissions, func(p Permission) bool { return p.ID == id }) {
+			return apperror.InvalidField(field, "unknown", fmt.Sprintf("contains %q, which is not a permission of the API", id))
+		}
+	}
+	return nil
 }
 
 // intersectIDs returns the requested IDs that are part of available, preserving the order of available

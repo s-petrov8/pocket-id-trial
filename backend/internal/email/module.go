@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	htemplate "html/template"
+	"log/slog"
 	"net"
 	"net/url"
 	"path"
@@ -20,6 +21,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
+	"github.com/pocket-id/pocket-id/backend/internal/utils"
 	"github.com/pocket-id/pocket-id/backend/resources"
 )
 
@@ -124,13 +126,18 @@ func (m *Module) SendOneTimeAccessEmail(ctx context.Context, dbConfig *appconfig
 	})
 }
 
-// SendLoginCodesOff tells a user who turned off login codes by email that someone asked for one
-func (m *Module) SendLoginCodesOff(ctx context.Context, dbConfig *appconfig.AppConfigModel, userFullName, userEmail string, userLocale *string) error {
+// SendLoginCodesOff tells a user without login codes by email that someone asked for one
+// forAdmin picks the notice for an admin, whose codes are off because admins are left out rather than by their own choice
+func (m *Module) SendLoginCodesOff(ctx context.Context, dbConfig *appconfig.AppConfigModel, userFullName, userEmail string, userLocale *string, forAdmin bool) error {
+	tmpl := loginCodesOffTemplate
+	if forAdmin {
+		tmpl = adminLoginCodesOffTemplate
+	}
 	return send(ctx, m, dbConfig, address{
 		name:   userFullName,
 		email:  userEmail,
 		locale: userLocale,
-	}, loginCodesOffTemplate, nil)
+	}, tmpl, nil)
 }
 
 // SendSignupInvitation sends in the language of the admin who invites, as the recipient has no account to take a language from
@@ -218,16 +225,37 @@ func send[V any](ctx context.Context, module *Module, dbConfig *appconfig.AppCon
 	}
 
 	// Send text and HTML together so clients can select the format they support
+	start := time.Now()
 	err = emailerService.SendEmail(ctx, emailer.EmailAddress{
 		Name:    singleLine(recipient.name),
-		Address: recipient.email,
+		Address: utils.EmailToASCII(recipient.email),
 	}, singleLine(subject), emailer.SendEmailMessage{
 		Text: text,
 		HTML: html,
 	})
+
+	// Log the delivery without personal data or secrets, so its time can be compared with when the recipient received it
+	_, recipientDomain, _ := strings.Cut(recipient.email, "@")
+	_, senderDomain, _ := strings.Cut(dbConfig.SmtpFrom.String(), "@")
+	logAttrs := []any{
+		slog.String("template", tmpl.path),
+		slog.String("locale", loc.Locale),
+		slog.String("recipientDomain", recipientDomain),
+		slog.String("senderDomain", senderDomain),
+		slog.Group("smtp",
+			slog.String("host", dbConfig.SmtpHost.String()),
+			slog.String("port", dbConfig.SmtpPort.String()),
+			slog.String("tls", dbConfig.SmtpTls.String()),
+			slog.Bool("auth", dbConfig.SmtpUser.String() != "" || dbConfig.SmtpPassword.String() != ""),
+			slog.Bool("skipCertVerify", dbConfig.SmtpSkipCertVerify.IsTrue()),
+		),
+		slog.Duration("duration", time.Since(start)),
+	}
 	if err != nil {
+		slog.DebugContext(ctx, "Failed to send email", logAttrs...)
 		return fmt.Errorf("failed to send email: %w", err)
 	}
+	slog.DebugContext(ctx, "Sent email", logAttrs...)
 
 	return nil
 }
@@ -287,7 +315,7 @@ func smtpConnString(dbConfig *appconfig.AppConfigModel) (string, error) {
 	}
 
 	query := url.Values{}
-	query.Set("fromAddress", dbConfig.SmtpFrom.String())
+	query.Set("fromAddress", utils.EmailToASCII(dbConfig.SmtpFrom.String()))
 	query.Set("fromName", singleLine(dbConfig.AppName.String()))
 	query.Set("tls", tlsMode)
 	if dbConfig.SmtpSkipCertVerify.IsTrue() {

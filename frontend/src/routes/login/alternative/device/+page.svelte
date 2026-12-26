@@ -1,11 +1,11 @@
 <script lang="ts">
-	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import AuthHeading from '#lib/components/auth/auth-heading.svelte';
 	import AuthTile from '#lib/components/auth/auth-tile.svelte';
 	import {
 		authPrimaryClass,
 		authQuietClass,
+		goToRedirect,
 		successHold,
 		takingYouMessage
 	} from '#lib/components/auth/auth-util.ts';
@@ -108,7 +108,7 @@
 			if (requestController !== controller) return;
 			success = true;
 			await successHold();
-			await goto(data.redirect);
+			await goToRedirect(data.redirect);
 		} catch (error) {
 			if (controller.signal.aborted) return;
 			// Retry transport and proxy failures because the device login request remains pending
@@ -185,7 +185,7 @@
 					y="2"
 					width="228"
 					height="228"
-					rx="26"
+					style:rx="calc(26px * var(--tile-radius-scale, 1))"
 					fill="none"
 					stroke="var(--border)"
 					stroke-width="3"
@@ -195,7 +195,7 @@
 					y="2"
 					width="228"
 					height="228"
-					rx="26"
+					style:rx="calc(26px * var(--tile-radius-scale, 1))"
 					fill="none"
 					stroke="var(--fg)"
 					stroke-width="3"
@@ -211,7 +211,7 @@
 				size={144}
 				role="img"
 				aria-label={m.device_login_qr_code()}
-				class="rounded-[18px] p-4"
+				class="rounded-[calc(18px*var(--tile-radius-scale,1))] p-4"
 			/>
 		</div>
 		<div class="flex max-w-64 flex-col gap-1">

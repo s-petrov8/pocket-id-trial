@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -972,6 +973,24 @@ func TestAuthorizationServiceAuthorizeReusesInteractionWhileNotSignedIn(t *testi
 	require.Equal(t, int64(1), count)
 }
 
+func TestAuthorizationServiceAuthorizeRejectsOversizedInteraction(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
+
+	const clientID = "test-client"
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+
+	_, err := service.authorize(t.Context(), authorizeInput{
+		requester:     newTestAuthorizeRequester("oversized-request", clientID, ""),
+		requestParams: map[string]string{"client_id": clientID, "state": strings.Repeat("a", maxInteractionParametersSize)},
+	})
+	require.ErrorIs(t, err, fosite.ErrInvalidRequest)
+
+	var count int64
+	require.NoError(t, db.Model(&InteractionSession{}).Count(&count).Error)
+	require.Zero(t, count)
+}
+
 func TestAuthorizationServiceAuthorizeRequiresLoginForUserBoundInteraction(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
@@ -1719,4 +1738,67 @@ func TestAuthorizationServiceSkipConsentHonorsPromptConsent(t *testing.T) {
 	interactionSession, err := newInteractionSessionService(db).get(t.Context(), authorization.InteractionID)
 	require.NoError(t, err)
 	require.True(t, interactionSession.ConsentRequired)
+}
+
+func TestAuthorizationServiceAuthorizeEndsSessionSignedInOnlyForTheRequest(t *testing.T) {
+	requestedAt := time.Now().Add(-time.Minute).UTC()
+
+	tests := []struct {
+		name               string
+		authenticationTime time.Time
+		sessionRemembered  bool
+		endSession         bool
+	}{
+		{name: "signed in for the request without staying", authenticationTime: requestedAt.Add(30 * time.Second), endSession: true},
+		{name: "signed in for the request and stayed", authenticationTime: requestedAt.Add(30 * time.Second), sessionRemembered: true},
+		{name: "signed in before the request", authenticationTime: requestedAt.Add(-time.Hour)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := testutils.NewDatabaseForTest(t)
+			require.NoError(t, claimmappingpolicy.Bootstrap(t.Context(), db))
+			service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, nil)
+
+			const (
+				userID        = "test-user"
+				clientID      = "test-client"
+				interactionID = "test-interaction"
+			)
+
+			require.NoError(t, db.Create(&model.User{Base: model.Base{ID: userID}}).Error)
+			require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+			require.NoError(t, db.Create(&model.UserAuthorizedClient{
+				UserID:   userID,
+				ClientID: clientID,
+				Scope:    datatype.StringList{"openid"},
+			}).Error)
+			require.NoError(t, db.Create(&InteractionSession{
+				Base:        model.Base{ID: interactionID},
+				Scopes:      datatype.StringList{"openid"},
+				ClientID:    clientID,
+				RequestedAt: datatype.DateTime(requestedAt),
+				Parameters:  map[string]string{},
+			}).Error)
+
+			authorization, err := service.authorize(t.Context(), authorizeInput{
+				userID:             userID,
+				sessionID:          "test-session",
+				authenticationTime: tt.authenticationTime,
+				sessionRemembered:  tt.sessionRemembered,
+				requester:          newTestAuthorizeRequester(interactionID, clientID, ""),
+				interactionID:      interactionID,
+			})
+			require.NoError(t, err)
+			require.False(t, authorization.RequiresInteraction)
+			require.Equal(t, tt.endSession, authorization.EndSession)
+
+			// A grant that outlives its session must not carry the session's ID, or the code exchange would be refused
+			if tt.endSession {
+				require.Empty(t, authorization.Session.SessionID)
+			} else {
+				require.Equal(t, "test-session", authorization.Session.SessionID)
+			}
+		})
+	}
 }

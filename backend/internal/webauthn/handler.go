@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -22,15 +23,21 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/utils/cookie"
 )
 
+// maxRegistrationResponseSize is a few times the size of the largest attestation authenticators send
+// It also bounds the RSA keys in the attestation's certificates, which go-webauthn verifies at a cost that grows with the square of their size
+const maxRegistrationResponseSize = 32 << 10
+
 type handler struct {
 	service   *Service
 	appConfig appconfig.AppConfigResolver
+	appURL    string
 }
 
-func newHandler(service *Service, appConfig appconfig.AppConfigResolver) *handler {
+func newHandler(service *Service, appConfig appconfig.AppConfigResolver, appURL string) *handler {
 	return &handler{
 		service:   service,
 		appConfig: appConfig,
+		appURL:    strings.TrimRight(appURL, "/"),
 	}
 }
 
@@ -62,9 +69,9 @@ func (h *handler) verifyRegistration(c *gin.Context) error {
 	}
 
 	// The body is read before the service opens its write transaction, so a client that withholds it can't keep the database locked
-	credentialCreationData, err := protocol.ParseCredentialCreationResponseBody(c.Request.Body)
+	credentialCreationData, err := protocol.ParseCredentialCreationResponseBody(http.MaxBytesReader(c.Writer, c.Request.Body, maxRegistrationResponseSize))
 	if err != nil {
-		return apperror.InvalidWebAuthnResponse(err)
+		return apperror.InvalidWebAuthnResponse(withDevInfo(err))
 	}
 
 	credential, err := h.service.VerifyRegistration(c.Request.Context(), dbConfig, sessionID, authz.PrincipalFrom(c), credentialCreationData, c.ClientIP(), c.Request.UserAgent())
@@ -110,7 +117,7 @@ func (h *handler) verifyLogin(c *gin.Context) error {
 
 	credentialAssertionData, err := protocol.ParseCredentialRequestResponseBody(c.Request.Body)
 	if err != nil {
-		return apperror.InvalidWebAuthnResponse(err)
+		return apperror.InvalidWebAuthnResponse(withDevInfo(err))
 	}
 
 	browserToken, _ := c.Cookie(cookie.KnownBrowserCookieName)
@@ -248,4 +255,11 @@ func (h *handler) getAuthenticatorIcon(c *gin.Context) error {
 
 	c.Data(http.StatusOK, mediaType, data)
 	return nil
+}
+
+// passkeyEndpoints tells credential managers where a user adds and manages passkeys
+// Both links open the same page, because passkeys are added from the list there
+func (h *handler) passkeyEndpoints(*gin.Context) (passkeyEndpointsDto, error) {
+	passkeysURL := h.appURL + "/settings/account#passkeys"
+	return passkeyEndpointsDto{Enroll: passkeysURL, Manage: passkeysURL}, nil
 }

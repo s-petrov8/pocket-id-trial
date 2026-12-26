@@ -3,7 +3,7 @@
 	import ProfilePictureSettings from '#lib/components/form/profile-picture-settings.svelte';
 	import FormattedMessage from '#lib/components/formatted-message.svelte';
 	import HashTabs from '#lib/components/hash-tabs.svelte';
-	import PagedBanner, { type BannerItem } from '#lib/components/paged-banner.svelte';
+	import AttentionBanner, { type BannerItem } from '#lib/components/attention-banner.svelte';
 	import SettingRow from '#lib/components/setting-row.svelte';
 	import * as Tabs from '@pocket-id/ui/tabs';
 	import { m } from '#lib/paraglide/messages.js';
@@ -13,6 +13,7 @@
 	import { isEmailVerificationPending } from '#lib/utils/email-verification-util.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
 	import { formatRelativeTime } from '#lib/utils/locale.util.ts';
+	import { getsLoginCodes } from '#lib/utils/login-code-util.ts';
 	import LanguagesIcon from '~icons/solar/translation-2-bold-duotone';
 	import { toast } from 'svelte-sonner';
 	import AccountForm from './account-form.svelte';
@@ -28,6 +29,7 @@
 	let tab = $state('profile');
 	let passkeys = $state(data.passkeys);
 	let passkeyList = $state<ReturnType<typeof PasskeyList>>();
+	let preferences = $state(data.preferences);
 
 	const user = $derived($userStore ?? data.account);
 	const emailRequired = $derived(isEmailVerificationPending(user, $appConfigStore));
@@ -61,24 +63,51 @@
 				action: user.email ? { label: m.send_email(), run: sendEmailVerification } : undefined
 			});
 		}
-		if (passkeys.length === 0) {
-			list.push({
-				tone: 'destructive',
-				title: m.add_a_passkey(),
-				description: m.auth_skip_passkey_description(),
-				action: { label: m.add_passkey(), run: () => passkeyList!.createPasskey() }
-			});
-		} else if (passkeys.length === 1) {
-			list.push({
-				tone: 'warning',
-				title: m.add_backup_passkey(),
-				description: m.add_backup_passkey_description({ name: passkeys[0].name }),
-				action: { label: m.add_passkey(), run: () => passkeyList!.createPasskey() }
-			});
+		// A user who gets login codes by email can sign in without a passkey, so the passkey tasks would only nag
+		if (!getsLoginCodes(user, preferences, $appConfigStore)) {
+			if (passkeys.length === 0) {
+				list.push({
+					tone: 'destructive',
+					title: m.add_a_passkey(),
+					description: m.auth_skip_passkey_description(),
+					action: { label: m.add_passkey(), run: () => passkeyList!.createPasskey() }
+				});
+			} else if (
+				passkeys.length === 1 &&
+				!isRecentlyDismissed(preferences.backupPasskeyReminderDismissedAt)
+			) {
+				list.push({
+					tone: 'warning',
+					title: m.add_backup_passkey(),
+					description: m.add_backup_passkey_description({ name: passkeys[0].name }),
+					action: { label: m.add_passkey(), run: () => passkeyList!.createPasskey() },
+					onDismiss: dismissBackupPasskeyReminder
+				});
+			}
 		}
-		// The banner shows the first task, so blocking ones go ahead of warnings
+		// Blocking tasks go ahead of warnings
 		return list.sort((a, b) => Number(b.tone === 'destructive') - Number(a.tone === 'destructive'));
 	});
+
+	// A dismissed reminder comes back after three months, so a single passkey doesn't stay unnoticed for good
+	function isRecentlyDismissed(dismissedAt: string | null) {
+		if (!dismissedAt) return false;
+		const reminderReturnsAt = new Date(dismissedAt);
+		reminderReturnsAt.setMonth(reminderReturnsAt.getMonth() + 3);
+		return reminderReturnsAt > new Date();
+	}
+
+	function dismissBackupPasskeyReminder() {
+		const previous = preferences.backupPasskeyReminderDismissedAt;
+		const dismissedAt = new Date().toISOString();
+		preferences.backupPasskeyReminderDismissedAt = dismissedAt;
+		userService
+			.updateCurrentPreferences({ backupPasskeyReminderDismissedAt: dismissedAt })
+			.catch((e) => {
+				preferences.backupPasskeyReminderDismissedAt = previous;
+				axiosErrorToast(e);
+			});
+	}
 
 	async function sendEmailVerification() {
 		await userService
@@ -138,7 +167,7 @@
 	<!-- Svelte leaves anchor nodes behind, so :empty never matches and the wrapper hides when it holds no element -->
 	<div class="flex flex-col gap-3 not-has-[*]:hidden">
 		<EmailVerificationStateBox />
-		<PagedBanner items={tasks} />
+		<AttentionBanner items={tasks} />
 	</div>
 
 	<!-- Inactive panels stay mounted, so unsaved profile edits survive a look at another tab -->
@@ -180,8 +209,8 @@
 					<LocalePicker {...props} />
 				{/snippet}
 			</SettingRow>
-			{#await Promise.all([data.preferences, data.apiKeyCount]) then [preferences, apiKeyCount]}
-				<EmailPreferences account={user} {preferences} hasApiKeys={apiKeyCount > 0} />
+			{#await data.apiKeyCount then apiKeyCount}
+				<EmailPreferences account={user} bind:preferences hasApiKeys={apiKeyCount > 0} />
 			{/await}
 		</Tabs.Content>
 

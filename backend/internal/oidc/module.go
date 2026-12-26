@@ -186,18 +186,18 @@ func New(ctx context.Context, deps Dependencies) (*Module, error) {
 		cimdResolver: cimdResolver,
 		apiAccess:    deps.APIAccess,
 
-		authorizationHandler: newAuthorizationHandler(provider, authorizationService),
+		authorizationHandler: newAuthorizationHandler(provider, authorizationService, deps.Sessions),
 		tokenHandler:         newTokenHandler(provider, claimsService, deps.APIAccess, deps.Sessions),
 		userInfoHandler:      newUserInfoHandler(provider, claimsService, deps.Config.BaseURL),
 		parHandler:           newPARHandler(provider),
 		introspectionHandler: newIntrospectionHandler(provider, authenticator, claimsService, deps.APIAccess, deps.Config.BaseURL),
 		endSessionHandler:    newEndSessionHandler(endSessionService, deps.Sessions, deps.Config.BaseURL),
-		deviceHandler:        newDeviceHandler(provider, deviceService),
+		deviceHandler:        newDeviceHandler(provider, deviceService, deps.Sessions),
 
 		claimMappingsPreviewHandler: &claimMappingsPreviewHandler{claimsService: claimsService},
 		discoveryHandler:            &discoveryHandler{db: deps.DB, keys: deps.Signer, getCIMDURLAllowlist: deps.GetCIMDURLAllowlist},
 		clientHandler: &clientHandler{
-			service:      newClientService(deps.DB, previewBuilder, cimdResolver, deps.ScimSync, deps.BackchannelLogout, deps.AuditLog, deps.LogoHTTPClient, deps.FileStorage),
+			service:      newClientService(deps.DB, previewBuilder, cimdResolver, deps.ScimSync, deps.BackchannelLogout, deps.AuditLog, deps.APIAccess, deps.LogoHTTPClient, deps.FileStorage),
 			appConfig:    deps.AppConfig,
 			apiAccess:    deps.APIAccess,
 			groupMembers: deps.GroupMembers,
@@ -224,13 +224,15 @@ func (m *Module) VerifyAccessToken(ctx context.Context, token string) (fosite.Ac
 
 // RegisterRoutes mounts the OIDC endpoints and the admin endpoints for clients
 // protectPocketIDClients guards the routes that change a client, which need admin access when that client may use Pocket ID's own API
-func (m *Module) RegisterRoutes(root, api *authz.Router, logoSizeLimit, protectPocketIDClients gin.HandlerFunc) {
+// userCodeRateLimit throttles the routes that look up a device flow's user code, which is short enough to guess otherwise
+func (m *Module) RegisterRoutes(root, api *authz.Router, logoSizeLimit, protectPocketIDClients, authorizationRequestRateLimit, userCodeRateLimit gin.HandlerFunc) {
 	// Fosite splits and decodes the values of a protocol request before anything is known about the caller, at a multiple of their size in memory
 	// Their bodies therefore get the limit that the URL and the headers of a request already have
 	protocol := api.With(limitProtocolBody)
 
 	// Browsers reach the authorize endpoint through a redirect, so authorization errors are shown on the interaction error page instead of as JSON
-	authorize := root.Use(m.authorizationHandler.redirectAuthorizationErrors).Optional()
+	// Anonymous authorization requests each store a row, so they get a limit of their own
+	authorize := root.Use(m.authorizationHandler.redirectAuthorizationErrors).With(authorizationRequestRateLimit).Optional()
 	authorize.GET("/authorize", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.authorizationHandler.authorize})
 	authorize.With(limitProtocolBody).POST("/authorize", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.authorizationHandler.authorize})
 
@@ -257,7 +259,7 @@ func (m *Module) RegisterRoutes(root, api *authz.Router, logoSizeLimit, protectP
 	api.Optional().GET("/oidc/interactions/:id", authz.Authenticated, httpserver.Endpoint{Handler: m.authorizationHandler.getInteractionSession})
 	api.POST("/oidc/interactions/:id/complete", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.authorizationHandler.completeInteraction})
 
-	protocol.POST("/oidc/par", authz.Public, httpserver.Endpoint{Handler: m.parHandler.pushedAuthorizationRequest})
+	protocol.With(authorizationRequestRateLimit).POST("/oidc/par", authz.Public, httpserver.Endpoint{Handler: m.parHandler.pushedAuthorizationRequest})
 
 	protocol.POST("/oidc/token", authz.Public, httpserver.Endpoint{Handler: m.tokenHandler.token})
 
@@ -282,9 +284,9 @@ func (m *Module) RegisterRoutes(root, api *authz.Router, logoSizeLimit, protectP
 	api.Optional().GET("/oidc/end-session/request", authz.AccountSession, httpserver.Endpoint{Handler: m.endSessionHandler.getEndSessionRequest})
 	protocol.Optional().POST("/oidc/end-session/confirm", authz.AccountSession, httpserver.Endpoint{Handler: m.endSessionHandler.confirmEndSession})
 
-	protocol.POST("/oidc/device/authorize", authz.Public, httpserver.Endpoint{Handler: m.deviceHandler.authorizeDevice})
-	api.POST("/oidc/device/verify", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.deviceHandler.verifyDeviceCode})
-	api.GET("/oidc/device/info", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.deviceHandler.deviceCodeInfo})
+	protocol.With(authorizationRequestRateLimit).POST("/oidc/device/authorize", authz.Public, httpserver.Endpoint{Handler: m.deviceHandler.authorizeDevice})
+	api.With(userCodeRateLimit).POST("/oidc/device/verify", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.deviceHandler.verifyDeviceCode})
+	api.With(userCodeRateLimit).GET("/oidc/device/info", authz.AccountAuthorize, httpserver.Endpoint{Handler: m.deviceHandler.deviceCodeInfo})
 
 	admin := api.Group("/admin")
 	// A client with access to Pocket ID's own API can act with admin scopes, so changing it also needs admin access

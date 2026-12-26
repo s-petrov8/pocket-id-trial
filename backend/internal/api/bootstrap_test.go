@@ -135,14 +135,21 @@ func TestBuiltInAPIGrantsClientsOnlyAdminScopesForThemselves(t *testing.T) {
 	builtIn := loadBuiltInAPI(t, db)
 	usersRead := findPermission(builtIn, string(authz.UsersRead))
 	accountRead := findPermission(builtIn, string(authz.AccountRead))
-	applied, err := svc.SetAPIClientAccess(t.Context(), BuiltInAPIID, "confidential-1", APIClientGrant{
+	// A client acting as itself has no account, so the whole grant is rejected instead of applied without the account scope
+	_, err := svc.SetAPIClientAccess(t.Context(), BuiltInAPIID, "confidential-1", APIClientGrant{
 		UserDelegatedPermissionIDs: []string{accountRead.ID},
 		ClientPermissionIDs:        []string{usersRead.ID, accountRead.ID},
+	})
+	require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed), err)
+
+	applied, err := svc.SetAPIClientAccess(t.Context(), BuiltInAPIID, "confidential-1", APIClientGrant{
+		UserDelegatedPermissionIDs: []string{accountRead.ID},
+		ClientPermissionIDs:        []string{usersRead.ID},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{accountRead.ID}, applied.UserDelegatedPermissionIDs)
 	assert.True(t, applied.ClientAccess)
-	assert.Equal(t, []string{usersRead.ID}, applied.ClientPermissionIDs, "a client acting as itself has no account")
+	assert.Equal(t, []string{usersRead.ID}, applied.ClientPermissionIDs)
 }
 
 func TestListPutsTheBuiltInAPIFirstWithoutASort(t *testing.T) {
@@ -239,4 +246,12 @@ func TestChangingClientsWithPocketIDAccessRequiresAdminAccess(t *testing.T) {
 	require.True(t, apperror.IsCode(err, apperror.CodeForbidden), err)
 	require.NoError(t, m.RequireAdminAccessForClients(t.Context(), nil, clientsWrite, "photos"))
 	require.NoError(t, m.RequireAdminAccessForClients(t.Context(), nil, authz.Principal{Scopes: authz.NewScopeSet(authz.AdminAccessWrite)}, "automation"))
+
+	// A CIMD client reaches the API through its opt-in, without an access row
+	require.NoError(t, db.Create(&model.Client{Base: model.Base{ID: "https://agent.example.com/client.json"}, Name: "Agent", ClientType: model.ClientTypeCIMD}).Error)
+	require.NoError(t, m.RequireAdminAccessForClients(t.Context(), nil, clientsWrite, "https://agent.example.com/client.json"))
+	require.NoError(t, db.Model(&API{}).Where("id = ?", BuiltInAPIID).Update("allow_cimd_clients", true).Error)
+	err = m.RequireAdminAccessForClients(t.Context(), nil, clientsWrite, "photos", "https://agent.example.com/client.json")
+	require.True(t, apperror.IsCode(err, apperror.CodeForbidden), err)
+	require.NoError(t, m.RequireAdminAccessForClients(t.Context(), nil, clientsWrite, "photos"))
 }

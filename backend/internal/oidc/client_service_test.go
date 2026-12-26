@@ -1,6 +1,7 @@
 package oidc
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -592,6 +593,20 @@ func TestClientService_CreateClient_byClientActingForItself(t *testing.T) {
 	assert.Nil(t, fetched.CreatedByID)
 }
 
+// A client's login tokens carry its ID as their audience, so the ID must not name an API
+func TestClientService_CreateClient_rejectsAPIResourceAsID(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	s := &clientService{db: db, auditLog: &fakeAuditLogger{}, apiAccess: userAccess(map[string][]string{"api://orders": nil})}
+
+	for _, id := range []string{"api://orders", "api://orders/"} {
+		_, _, err := s.CreateClient(t.Context(), dto.ClientCreateDto{ID: id, ClientUpdateDto: dto.ClientUpdateDto{Name: "Orders"}}, auditlogs.Origin{}, false)
+		require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed), "client ID %q: %v", id, err)
+	}
+
+	_, _, err := s.CreateClient(t.Context(), dto.ClientCreateDto{ID: "api://photos", ClientUpdateDto: dto.ClientUpdateDto{Name: "Photos"}}, auditlogs.Origin{}, false)
+	require.NoError(t, err)
+}
+
 func TestClientService_CreateClient_initialSecret(t *testing.T) {
 	for _, test := range []struct {
 		name             string
@@ -685,6 +700,43 @@ func TestClientService_CreateClient_tokenLifetimes(t *testing.T) {
 			assert.Equal(t, test.wantRefresh, fetched.RefreshTokenDurationMinutes)
 		})
 	}
+}
+
+// removedAPIAccess records the clients whose own API access was removed
+type removedAPIAccess struct {
+	fakeAPIAccess
+	clientIDs *[]string
+}
+
+func (r removedAPIAccess) RemoveClientSubjectAccess(_ context.Context, _ *gorm.DB, clientID string) error {
+	*r.clientIDs = append(*r.clientIDs, clientID)
+	return nil
+}
+
+func TestClientService_UpdateClient_removesOwnAPIAccessWhenBecomingPublic(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+
+	var removed []string
+	s := &clientService{db: db, auditLog: &fakeAuditLogger{}, apiAccess: removedAPIAccess{clientIDs: &removed}}
+
+	client := model.Client{Name: "Test Client", CallbackURLs: datatype.StringList{"https://example.com/callback"}}
+	require.NoError(t, db.Create(&client).Error)
+
+	// A client that stays confidential keeps the access it holds as itself
+	input := dto.ClientUpdateDto{Name: "Test Client", CallbackURLs: []string{"https://example.com/callback"}}
+	_, err := s.UpdateClient(t.Context(), client.ID, dto.Replace(input), auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.Empty(t, removed)
+
+	input.IsPublic = true
+	_, err = s.UpdateClient(t.Context(), client.ID, dto.Replace(input), auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{client.ID}, removed)
+
+	// A client that already is public has nothing left to remove
+	_, err = s.UpdateClient(t.Context(), client.ID, dto.Replace(input), auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.Len(t, removed, 1)
 }
 
 func TestClientService_UpdateClient_tokenLifetimes(t *testing.T) {

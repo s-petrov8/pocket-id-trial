@@ -1,6 +1,7 @@
 <script lang="ts">
-	import PagedBanner from '#lib/components/paged-banner.svelte';
+	import AttentionBanner from '#lib/components/attention-banner.svelte';
 	import AuthorizeTiles from '#lib/components/auth/authorize-tiles.svelte';
+	import EnvOverrideLock from '#lib/components/env-override-lock.svelte';
 	import AppearancePreview from '#lib/components/appearance/appearance-preview.svelte';
 	import {
 		appearance,
@@ -25,6 +26,7 @@
 	import { Switch } from '@pocket-id/ui/switch';
 	import { cn } from '@pocket-id/ui/utils';
 	import { RadioGroup } from 'bits-ui';
+	import { toast } from 'svelte-sonner';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import CheckIcon from '~icons/solar/check-circle-linear';
 	import LockIcon from '~icons/solar/lock-keyhole-minimalistic-bold-duotone';
@@ -37,20 +39,30 @@
 
 	let {
 		envOverrides,
+		envFiles,
 		callback
 	}: {
 		envOverrides: Set<keyof AllAppConfig>;
+		envFiles: Record<string, string>;
 		callback: (appConfig: Partial<AllAppConfig>) => Promise<void>;
 	} = $props();
 
-	trackAppearance(callback);
+	// While the environment holds the appearance, the options stay usable so an admin can try them in the previews and copy the result into APPEARANCE
+	const locked = $appConfigStore.uiConfigDisabled || envOverrides.has('appearance');
+	trackAppearance(callback, envFiles, locked);
 
 	const uid = $props.id();
-	const disabled = $derived($appConfigStore.uiConfigDisabled || envOverrides.has('appearance'));
 
 	const customFont = $derived(appearance.customFont);
 	const isDefault = $derived(deepEqual(appearance.value, defaultAppearance));
-	const shownFonts = $derived(customFont ? fonts : fonts.filter((f) => f.value !== 'custom'));
+	// FONT_PATH makes titles use its font, so it's the only one on offer
+	const shownFonts = $derived(
+		envFiles.FONT_PATH
+			? fonts.filter((f) => f.value === 'custom')
+			: customFont
+				? fonts
+				: fonts.filter((f) => f.value !== 'custom')
+	);
 
 	// The draft only declares the custom font while it uses it, so the custom tile keeps the font loaded on its own
 	$effect(() => {
@@ -79,6 +91,11 @@
 		if (file) appearance.uploadFont(file);
 	}
 
+	async function copyValue() {
+		await navigator.clipboard.writeText(JSON.stringify(appearance.value));
+		toast.success(m.appearance_value_copied());
+	}
+
 	const fontFamily = (value: Font['kind']) =>
 		value === 'custom'
 			? "'Uploaded Font', 'Young Serif', serif"
@@ -86,15 +103,18 @@
 </script>
 
 <div class="flex w-full flex-col">
-	{#if envOverrides.has('appearance') && !$appConfigStore.uiConfigDisabled}
+	{#if locked}
 		<div class="mb-6">
-			<PagedBanner
+			<AttentionBanner
 				items={[
 					{
 						tone: 'info',
-						title: m.config_set_by_env(),
-						description: m.config_set_by_env_description(),
-						icon: LockIcon
+						title: m.appearance_preview_only(),
+						description: m.appearance_preview_only_description(),
+						icon: LockIcon,
+						docsHref:
+							'https://pocket-id.org/docs/configuration/environment-variables#overriding-the-ui-configuration',
+						action: { label: m.appearance_copy_value(), run: copyValue }
 					}
 				]}
 			/>
@@ -107,7 +127,6 @@
 		<PreviewSection
 			title={m.appearance_layout()}
 			class="pt-0 shadow-none lg:col-start-1 lg:row-start-1"
-			{disabled}
 		>
 			<RadioGroup.Root
 				aria-label={m.appearance_layout()}
@@ -145,7 +164,7 @@
 				<Button
 					variant="ghost"
 					size="sm"
-					disabled={disabled || isDefault}
+					disabled={isDefault}
 					onclick={() => (appearance.value = structuredClone(defaultAppearance))}
 				>
 					<RestartIcon />
@@ -157,10 +176,10 @@
 			</PreviewFigure>
 		</div>
 
-		<SurfacesSection class="max-lg:shadow-none lg:col-start-1 lg:row-start-2" {disabled} />
+		<SurfacesSection class="max-lg:shadow-none lg:col-start-1 lg:row-start-2" />
 	</div>
 
-	<PreviewSection title={m.appearance_sign_in_layout()} preview={signInPreview} {disabled}>
+	<PreviewSection title={m.appearance_sign_in_layout()} preview={signInPreview}>
 		<RadioGroup.Root
 			aria-label={m.appearance_sign_in_layout()}
 			class="flex flex-col gap-2"
@@ -193,15 +212,21 @@
 		</RadioGroup.Root>
 	</PreviewSection>
 
-	<PreviewSection title={m.appearance_typography()} preview={typePreview} {disabled}>
+	<PreviewSection title={m.appearance_typography()} preview={typePreview}>
 		<div class="flex flex-col gap-3">
-			<p id="{uid}-font" class="text-control text-fg font-medium">{m.appearance_title_font()}</p>
+			<p id="{uid}-font" class="text-control text-fg flex items-center gap-1 font-medium">
+				{m.appearance_title_font()}
+				{#if envFiles.FONT_PATH}
+					<EnvOverrideLock />
+				{/if}
+			</p>
 			<!-- The upload card always takes the last column, so every card is as wide as the ones below -->
 			<div class="grid grid-cols-3 gap-2">
 				<RadioGroup.Root
 					aria-labelledby="{uid}-font"
 					orientation="horizontal"
-					class={cn('grid gap-2', customFont ? 'col-span-2 grid-cols-2' : 'grid-cols-1')}
+					class={cn('grid gap-2', shownFonts.length > 1 ? 'col-span-2 grid-cols-2' : 'grid-cols-1')}
+					disabled={!!envFiles.FONT_PATH}
 					bind:value={
 						() => appearance.value.font.kind, (kind) => appearance.setFont(kind as Font['kind'])
 					}
@@ -222,20 +247,30 @@
 						</RadioGroup.Item>
 					{/each}
 				</RadioGroup.Root>
-				<label
-					class="border-border text-fg-muted hover:text-fg hover:bg-fill-row-hover has-focus-visible:outline-ring flex h-28 cursor-pointer flex-col justify-between rounded-md border border-dashed p-3.5 transition-colors duration-(--dur-fast) has-focus-visible:outline-2 has-focus-visible:outline-offset-2"
-				>
-					<input
-						type="file"
-						class="sr-only"
-						accept=".woff2,.woff,.ttf,.otf"
-						onchange={uploadFont}
-					/>
-					<UploadIcon class="size-5" />
-					<span class="text-caption text-fg font-medium"
-						>{customFont ? m.appearance_upload_another_font() : m.appearance_upload_font()}</span
+				<!-- A font set by FONT_PATH can't be replaced by an upload -->
+				<!-- While the appearance is locked only FONT_PATH can set a font, so the upload stays visible but disabled -->
+				{#if !envFiles.FONT_PATH}
+					<label
+						class={cn(
+							'border-border text-fg-muted has-focus-visible:outline-ring flex h-28 flex-col justify-between rounded-md border border-dashed p-3.5 transition-colors duration-(--dur-fast) has-focus-visible:outline-2 has-focus-visible:outline-offset-2',
+							locked
+								? 'cursor-not-allowed opacity-45'
+								: 'hover:text-fg hover:bg-fill-row-hover cursor-pointer'
+						)}
 					>
-				</label>
+						<input
+							type="file"
+							class="sr-only"
+							disabled={locked}
+							accept=".woff2,.woff,.ttf,.otf"
+							onchange={uploadFont}
+						/>
+						<UploadIcon class="size-5" />
+						<span class="text-caption text-fg font-medium"
+							>{customFont ? m.appearance_upload_another_font() : m.appearance_upload_font()}</span
+						>
+					</label>
+				{/if}
 			</div>
 		</div>
 
@@ -269,7 +304,7 @@
 		</div>
 	</PreviewSection>
 
-	<PreviewSection title={m.appearance_corner_radius()} preview={radiusPreview} {disabled}>
+	<PreviewSection title={m.appearance_corner_radius()} preview={radiusPreview}>
 		<RadioGroup.Root
 			aria-label={m.appearance_corner_radius()}
 			orientation="horizontal"
@@ -298,7 +333,7 @@
 		</RadioGroup.Root>
 	</PreviewSection>
 
-	<PreviewSection title={m.appearance_animations()} preview={motionPreview} {disabled}>
+	<PreviewSection title={m.appearance_animations()} preview={motionPreview}>
 		<RadioGroup.Root
 			aria-label={m.appearance_animations()}
 			orientation="horizontal"

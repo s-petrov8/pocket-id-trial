@@ -21,6 +21,7 @@ import (
 	"github.com/go-playground/locales/et"
 	"github.com/go-playground/locales/fi"
 	"github.com/go-playground/locales/fr"
+	"github.com/go-playground/locales/hr"
 	"github.com/go-playground/locales/hu"
 	"github.com/go-playground/locales/it"
 	"github.com/go-playground/locales/ja"
@@ -32,6 +33,7 @@ import (
 	"github.com/go-playground/locales/pt"
 	"github.com/go-playground/locales/pt_BR"
 	"github.com/go-playground/locales/ru"
+	"github.com/go-playground/locales/sl"
 	"github.com/go-playground/locales/sv"
 	"github.com/go-playground/locales/tr"
 	"github.com/go-playground/locales/uk"
@@ -56,6 +58,7 @@ var dateLocales = map[string]locales.Translator{
 	"et":    et.New(),
 	"fi":    fi.New(),
 	"fr":    fr.New(),
+	"hr":    hr.New(),
 	"hu":    hu.New(),
 	"it":    it.New(),
 	"ja":    ja.New(),
@@ -67,6 +70,7 @@ var dateLocales = map[string]locales.Translator{
 	"pt":    pt.New(),
 	"pt-BR": pt_BR.New(),
 	"ru":    ru.New(),
+	"sl":    sl.New(),
 	"sv":    sv.New(),
 	"tr":    tr.New(),
 	"uk":    uk.New(),

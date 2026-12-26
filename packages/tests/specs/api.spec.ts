@@ -52,8 +52,7 @@ test('Create API', async ({ page }) => {
 	await page.waitForURL('/settings/admin/apis/*');
 
 	await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Billing API');
-	// The resource can't change after creation, so it is shown as an identifier
-	await expect(page.getByRole('definition').first()).toContainText('https://api.billing.test');
+	await expect(page.getByLabel('Resource URI')).toHaveValue('https://api.billing.test');
 });
 
 test('Cannot create an API with the issuer as resource', async ({ page }) => {
@@ -81,6 +80,19 @@ test('Edit the name of an API', async ({ page }) => {
 
 	await page.reload();
 	await expect(name).toHaveValue('Orders API renamed');
+});
+
+test('Change the resource URI of an API', async ({ page }) => {
+	await page.goto(`/settings/admin/apis/${apis.orders.id}`);
+
+	await page.getByLabel('Resource URI').fill('https://api.orders.test/v2/');
+	await expect(page.getByText('Clients must switch to the new URI')).toHaveCSS('opacity', '1');
+	await saveUnsavedChanges(page);
+
+	// Pocket ID drops the trailing slash, so the saved URI no longer counts as a change
+	await expect(page.getByText('Clients must switch to the new URI')).toHaveCSS('opacity', '0');
+	const api = await (await page.request.get(`/api/admin/apis/${apis.orders.id}`)).json();
+	expect(api.resource).toBe('https://api.orders.test/v2');
 });
 
 test('Change the signing algorithm of an API', async ({ page }) => {
@@ -167,7 +179,7 @@ test('Grant a client user-delegated and client access to API permissions', async
 	await expect(
 		page.getByText(`${oidcClients.nextcloud.name} can’t request tokens for any API.`)
 	).toBeVisible();
-	await page.getByRole('button', { name: 'Add API…' }).first().click();
+	await page.getByRole('button', { name: 'Add API', exact: true }).first().click();
 	await page.getByRole('row', { name: apis.orders.name }).click();
 
 	// Grant read:orders and write:orders on behalf of users, but only write:orders for the client itself
@@ -197,7 +209,7 @@ test('Grant a client user-delegated and client access to API permissions', async
 	await expect(row).toContainText('As itself: 1 of 2');
 
 	// The API is not offered a second time, because the selection is filtered server-side
-	await page.getByRole('button', { name: 'Add API…' }).click();
+	await page.getByRole('button', { name: 'Add API', exact: true }).click();
 	const picker = page.getByRole('dialog');
 	await expect(picker.getByRole('row', { name: pocketIdApi.name })).toBeVisible();
 	await expect(picker.getByRole('row', { name: apis.orders.name })).toHaveCount(0);
@@ -208,7 +220,7 @@ test('Grant a client access from the API details page', async ({ page }) => {
 
 	// Nextcloud has no API access granted by default, so it can be picked from the client selection
 	await page.getByRole('tab', { name: 'Clients' }).click();
-	await page.getByRole('button', { name: 'Add client…' }).click();
+	await page.getByRole('button', { name: 'Add client', exact: true }).click();
 	await page.getByRole('dialog').getByRole('button', { name: oidcClients.nextcloud.name }).click();
 
 	await page
@@ -229,7 +241,7 @@ test('Grant a client access from the API details page', async ({ page }) => {
 	await expect(row).toContainText('On behalf of people: 1 of 2');
 
 	// Clients that already have access are filtered out of the selection, the others stay
-	await page.getByRole('button', { name: 'Add client…' }).click();
+	await page.getByRole('button', { name: 'Add client', exact: true }).click();
 	const picker = page.getByRole('dialog');
 	await expect(picker.getByRole('button', { name: oidcClients.tailscale.name })).toBeVisible();
 	await expect(picker.getByRole('button', { name: oidcClients.nextcloud.name })).toHaveCount(0);
@@ -251,7 +263,7 @@ test('Grant a client access to an API without any permission', async ({ page, ba
 
 	// The client is added with user-delegated access and no permission at all
 	await page.goto(`/settings/admin/apis/${api.id}#clients`);
-	await page.getByRole('button', { name: 'Add client…' }).click();
+	await page.getByRole('button', { name: 'Add client', exact: true }).click();
 	await page.getByRole('dialog').getByRole('button', { name: client.name }).click();
 	await page.getByRole('dialog').getByRole('button', { name: 'Save access' }).click();
 
@@ -556,7 +568,7 @@ test('A client calls Pocket ID with an access token for the built-in API', async
 	await page.goto(`/settings/admin/apis/${pocketIdApi.id}`);
 	await expect(page.getByText('Built-in', { exact: true })).toBeVisible();
 	await page.getByRole('tab', { name: 'Clients' }).click();
-	await page.getByRole('button', { name: 'Add client…' }).click();
+	await page.getByRole('button', { name: 'Add client', exact: true }).click();
 	await page.getByRole('dialog').getByRole('button', { name: client.name }).click();
 	await page.getByRole('checkbox', { name: 'On behalf of people: Users · Read' }).click();
 	await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click();
@@ -611,7 +623,7 @@ test('A client calls Pocket ID as itself with the client credentials grant', asy
 	// A client acting as itself can only get admin scopes, and the ones amounting to admin access come with a warning
 	await page.goto(`/settings/admin/apis/${pocketIdApi.id}`);
 	await page.getByRole('tab', { name: 'Clients' }).click();
-	await page.getByRole('button', { name: 'Add client…' }).click();
+	await page.getByRole('button', { name: 'Add client', exact: true }).click();
 	await page.getByRole('dialog').getByRole('button', { name: client.name }).click();
 	const dialog = page.getByRole('dialog');
 	await expect(dialog.getByRole('checkbox', { name: 'As itself: Profile · Read' })).toBeDisabled();

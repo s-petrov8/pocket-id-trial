@@ -89,6 +89,7 @@ func (s *AppConfigService) GetConfig(parentCtx context.Context) (*AppConfigModel
 	if err != nil {
 		return nil, err
 	}
+	cfg.applyFontPath()
 
 	return cfg, nil
 }
@@ -233,13 +234,14 @@ func (s *AppConfigService) UpdateAppConfig(ctx context.Context, update dto.Updat
 	if err != nil {
 		return nil, err
 	}
+	cfg.applyFontPath()
 	return cfg.ToAppConfigVariableSlice(true, s.envOverrides), nil
 }
 
 // needsAdminAccess reports whether changing the setting needs admin access
-// LDAP decides who becomes an admin, whoever controls the mail server can read the login codes sent to admins, and the CIMD allowlist decides which clients may ask admins for access to Pocket ID's own API
+// LDAP decides who becomes an admin, whoever controls the mail server can read the login codes sent to admins, the admins' login codes open a sign-in to their accounts that needs no passkey, and the CIMD allowlist decides which clients may ask admins for access to Pocket ID's own API
 func needsAdminAccess(key string) bool {
-	return strings.HasPrefix(key, "ldap") || strings.HasPrefix(key, "smtp") || key == "cimdUrlAllowlist"
+	return strings.HasPrefix(key, "ldap") || strings.HasPrefix(key, "smtp") || key == "emailLoginCodesForAdmins" || key == "cimdUrlAllowlist"
 }
 
 // UpdateAppConfigValues updates the provided application configuration values.
@@ -353,6 +355,7 @@ func newEnvConfig(overrides map[string]string) (*AppConfigModel, error) {
 	if err != nil {
 		return nil, err
 	}
+	config.applyFontPath()
 
 	// Validate the resolved configuration before exposing values to the rest of the application
 	err = validateEnvConfig(config)

@@ -28,9 +28,12 @@ const (
 	RateLimitDeviceLoginCreate       = "device-login-create"
 	RateLimitDeviceLoginExchange     = "device-login-exchange"
 	RateLimitDeviceLoginVerification = "device-login-verification"
+	RateLimitOIDCDeviceCode          = "oidc-device-code"
 	RateLimitSendEmailVerification   = "send-email-verification"
 	RateLimitVerifyEmail             = "verify-email"
 	RateLimitInternal                = "internal"
+	RateLimitAuthorizationRequest    = "authorization-request"
+	RateLimitWebauthnLoginStart      = "webauthn-login-start"
 )
 
 // RateLimitPolicy is the configuration for a single rate-limit actor
@@ -61,9 +64,12 @@ func RateLimitPolicies() []RateLimitPolicy {
 		{Name: RateLimitDeviceLoginCreate, Rate: 1, Per: 10 * time.Second, Burst: 5},
 		{Name: RateLimitDeviceLoginExchange, Rate: 1, Per: 2 * time.Second, Burst: 10},
 		{Name: RateLimitDeviceLoginVerification, Rate: 1, Per: 10 * time.Second, Burst: 5},
+		{Name: RateLimitOIDCDeviceCode, Rate: 1, Per: 10 * time.Second, Burst: 10},
 		{Name: RateLimitSendEmailVerification, Rate: 2, Per: 10 * time.Minute, Burst: 3},
 		{Name: RateLimitVerifyEmail, Rate: 1, Per: 10 * time.Second, Burst: 5},
 		{Name: RateLimitInternal, Rate: 20, Per: time.Second, Burst: 20},
+		{Name: RateLimitAuthorizationRequest, Rate: 10, Per: time.Second, Burst: 100},
+		{Name: RateLimitWebauthnLoginStart, Rate: 1, Per: time.Second, Burst: 20},
 	}
 }
 

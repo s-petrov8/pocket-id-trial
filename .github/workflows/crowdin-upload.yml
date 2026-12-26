@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
 
       - name: Upload sources
-        uses: crowdin/github-action@d651c77756acbe11a31d77a6fb79d8a239e1e05a # v3.6.0
+        uses: crowdin/github-action@c056ce8775da27bb0648edc1b2164349b2a25cc0 # v3.6.1
         with:
           upload_sources: true
           upload_translations: false
@@ -37,3 +37,16 @@ jobs:
           crowdin_branch_name: "[pocket-id.pocket-id] main"
         env:
           CROWDIN_PERSONAL_TOKEN: ${{ secrets.CROWDIN_PERSONAL_TOKEN }}
+
+      # The sync job adds context before it translates, and diffs the pushed range to adjust translations of changed strings
+      - name: Start the Crowdin translation sync job
+        env:
+          WEBHOOK_URL: ${{ vars.CROWDIN_SYNC_WEBHOOK_URL }}
+          WEBHOOK_TOKEN: ${{ secrets.CROWDIN_SYNC_WEBHOOK_TOKEN }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          jq -n --arg before "$BEFORE" --arg after "$GITHUB_SHA" '{before: $before, after: $after}' |
+            curl -fsS -X POST "$WEBHOOK_URL" \
+              -H "Authorization: Bearer $WEBHOOK_TOKEN" \
+              -H "Content-Type: application/json" \
+              --data-binary @-

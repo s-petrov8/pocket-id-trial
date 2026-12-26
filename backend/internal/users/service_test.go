@@ -38,7 +38,7 @@ func newTestUserServiceOn(t *testing.T, db *gorm.DB) *Service {
 
 	fileStorage, err := storage.NewDatabaseStorage(db)
 	require.NoError(t, err)
-	appAssets, err := appassets.New(t.Context(), db, fileStorage)
+	appAssets, err := appassets.New(t.Context(), db, fileStorage, nil)
 	require.NoError(t, err)
 
 	return newService(Dependencies{
@@ -48,6 +48,15 @@ func newTestUserServiceOn(t *testing.T, db *gorm.DB) *Service {
 		FileStorage:  fileStorage,
 		AuditLog:     &fakeAuditLogger{},
 	})
+}
+
+type fakeSessionTerminator struct {
+	signedOut []string
+}
+
+func (f *fakeSessionTerminator) SignOutEverywhere(_ context.Context, userID string, _ auditlogs.Origin) error {
+	f.signedOut = append(f.signedOut, userID)
+	return nil
 }
 
 type fakeAuditLogger struct {
@@ -427,6 +436,21 @@ func TestMarkingEmailVerifiedClearsSignupDeadline(t *testing.T) {
 	require.Nil(t, stored.EmailVerificationDeadline)
 }
 
+func TestUpdateUserEndsTheSessionsOfADisabledUser(t *testing.T) {
+	userService := newTestUserService(t)
+	sessions := &fakeSessionTerminator{}
+	userService.sessions = sessions
+	user := model.User{Username: "member"}
+	require.NoError(t, userService.db.Create(&user).Error)
+
+	// Only disabling the user ends their sessions, not saving them while already disabled or enabling them again
+	for _, disabled := range []bool{true, true, false} {
+		_, err := userService.UpdateUser(t.Context(), &appconfig.AppConfigModel{}, user.ID, dto.Replace(dto.UserCreateDto{Username: "member", Disabled: disabled}), false, false, auditlogs.Origin{})
+		require.NoError(t, err)
+	}
+	assert.Equal(t, []string{user.ID}, sessions.signedOut)
+}
+
 // The setting can be turned on while users without an email exist, and an admin must still be able to change or disable them
 func TestUpdateUserWithoutEmailWhileEmailsAreRequired(t *testing.T) {
 	userService := newTestUserService(t)
@@ -593,12 +617,13 @@ func TestUpdatePreferencesMergesOntoTheDefaults(t *testing.T) {
 	user, err := userService.CreateUser(t.Context(), appconfig.NewTestConfig(nil), dto.UserCreateDto{Username: "user", FirstName: "User", Email: new("user@example.com")}, auditlogs.Origin{})
 	require.NoError(t, err)
 
-	_, err = userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"emailLoginCodes": false, "pinnedApps": []string{"app-2", "app-1"}}))
+	dismissedAt := datatype.DateTime(time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC))
+	_, err = userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"emailLoginCodes": false, "pinnedApps": []string{"app-2", "app-1"}, "backupPasskeyReminderDismissedAt": dismissedAt}))
 	require.NoError(t, err)
 	updated, err := userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"signInNotifications": model.SignInNotificationsAlways}))
 	require.NoError(t, err)
 
-	want := model.UserPreference{UserID: user.ID, SignInNotifications: model.SignInNotificationsAlways, APIKeyExpiryEmails: true, EmailLoginCodes: new(false), PinnedApps: datatype.StringList{"app-2", "app-1"}}
+	want := model.UserPreference{UserID: user.ID, SignInNotifications: model.SignInNotificationsAlways, APIKeyExpiryEmails: true, EmailLoginCodes: new(false), PinnedApps: datatype.StringList{"app-2", "app-1"}, BackupPasskeyReminderDismissedAt: &dismissedAt}
 	require.Equal(t, want, updated)
 	stored, err := userService.GetPreferences(t.Context(), user.ID)
 	require.NoError(t, err)

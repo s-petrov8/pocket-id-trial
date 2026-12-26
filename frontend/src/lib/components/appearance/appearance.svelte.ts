@@ -162,6 +162,7 @@ export type BrandImageKey =
 
 export const brandImages: {
 	key: BrandImageKey;
+	envVariable: string;
 	title: () => string;
 	name: () => string;
 	label?: () => string;
@@ -176,6 +177,7 @@ export const brandImages: {
 }[] = [
 	{
 		key: 'logoLight',
+		envVariable: 'LOGO_LIGHT_PATH',
 		title: m.logo,
 		name: m.config_image_light_logo,
 		label: m.light,
@@ -187,6 +189,7 @@ export const brandImages: {
 	},
 	{
 		key: 'logoDark',
+		envVariable: 'LOGO_DARK_PATH',
 		title: m.logo,
 		name: m.config_image_dark_logo,
 		label: m.dark,
@@ -199,6 +202,7 @@ export const brandImages: {
 	},
 	{
 		key: 'background',
+		envVariable: 'BACKGROUND_IMAGE_PATH',
 		title: m.config_signin_background,
 		name: m.config_image_background,
 		spec: m.config_signin_background_spec,
@@ -211,6 +215,7 @@ export const brandImages: {
 	},
 	{
 		key: 'emailLogo',
+		envVariable: 'EMAIL_LOGO_PATH',
 		title: m.email_logo,
 		name: m.config_image_email_logo,
 		spec: m.config_email_logo_spec,
@@ -219,6 +224,7 @@ export const brandImages: {
 	},
 	{
 		key: 'favicon',
+		envVariable: 'FAVICON_PATH',
 		title: m.favicon,
 		name: m.config_image_favicon,
 		spec: m.config_favicon_spec,
@@ -227,6 +233,7 @@ export const brandImages: {
 	},
 	{
 		key: 'defaultProfilePicture',
+		envVariable: 'DEFAULT_PROFILE_PICTURE_PATH',
 		title: m.default_profile_picture,
 		name: m.config_image_default_profile_picture,
 		spec: m.config_default_profile_picture_spec,
@@ -278,20 +285,27 @@ class AppearanceDraft {
 	imagesKey = $state(0);
 	// The last font uploaded into the draft, which stays on offer while another font is picked
 	fontFile = $state<File>();
+	// The names of the asset files set in the environment, keyed by their variable, which can't be changed here
+	envFiles = $state<Record<string, string>>({});
+	// Set while UI_CONFIG_DISABLED or APPEARANCE holds the appearance, so its options can be tried in the previews but never saved
+	locked = $state(false);
 
 	saved = $derived(withDefaults(config.current?.appearance ?? {}));
 
 	changes = $derived(
-		(Object.keys(defaultAppearance) as (keyof Appearance)[]).filter(
-			(key) => !deepEqual(this.value[key], this.saved[key])
-		).length +
-			Object.keys(this.images).length +
-			(this.value.font.kind === 'custom' && this.fontFile ? 1 : 0)
+		(this.locked
+			? 0
+			: (Object.keys(defaultAppearance) as (keyof Appearance)[]).filter(
+					(key) => !deepEqual(this.value[key], this.saved[key])
+				).length + (this.value.font.kind === 'custom' && this.fontFile ? 1 : 0)) +
+			Object.keys(this.images).length
 	);
 
-	// The custom font to offer: the one uploaded into the draft, or else the saved one
+	// The custom font to offer: the one uploaded into the draft, the one FONT_PATH sets, or else the saved one
 	customFont = $derived.by(() => {
 		if (this.fontFile) return { name: fontName(this.fontFile.name), url: objectUrl(this.fontFile) };
+		if (this.envFiles.FONT_PATH)
+			return { name: fontName(this.envFiles.FONT_PATH), url: cachedTitleFont.getUrl() };
 		if (this.saved.font.kind === 'custom')
 			return { name: this.saved.font.name, url: cachedTitleFont.getUrl() };
 		return null;
@@ -339,8 +353,9 @@ class AppearanceDraft {
 	async save(update: (config: Partial<AllAppConfig>) => Promise<void>) {
 		const { logoLight, logoDark, background, emailLogo, favicon, defaultProfilePicture } =
 			this.images;
-		const font =
-			this.value.font.kind === 'custom'
+		const font = this.locked
+			? undefined
+			: this.value.font.kind === 'custom'
 				? this.fontFile
 				: this.saved.font.kind === 'custom'
 					? null
@@ -363,9 +378,12 @@ class AppearanceDraft {
 				? appConfigService.deleteBackgroundImage()
 				: background && appConfigService.updateBackgroundImage(background)
 		]);
-		await update({ appearance: $state.snapshot(this.value) });
+		// A locked appearance keeps its draft, including the uploaded font, so the previews still show what was tried
+		if (!this.locked) {
+			await update({ appearance: $state.snapshot(this.value) });
+			this.fontFile = undefined;
+		}
 		this.images = {};
-		this.fontFile = undefined;
 	}
 
 	discard() {
@@ -406,7 +424,13 @@ export const previewClass = () => `appearance-draft ${previewMode.current}`;
 
 // Registers the draft with the unsaved-changes bar for as long as the calling component lives
 // Leaving the form takes saving or discarding the draft, so the form starts it from the saved appearance, which only arrives with the app config
-export function trackAppearance(update: (config: Partial<AllAppConfig>) => Promise<void>) {
+export function trackAppearance(
+	update: (config: Partial<AllAppConfig>) => Promise<void>,
+	envFiles: Record<string, string>,
+	locked: boolean
+) {
+	appearance.envFiles = envFiles;
+	appearance.locked = locked;
 	appearance.discard();
 	trackUnsavedSection(
 		() => appearance.changes,
@@ -577,6 +601,9 @@ function typeVars(a: Appearance, base: ThemeBase, full: boolean) {
 	if (full || a.radius !== 1)
 		for (const { token, value } of base.radii) vars[token] = `calc(${value} * ${a.radius})`;
 	if (full) vars['appearance-radius'] = String(a.radius);
+
+	// Small tiles are drawn at the default radius, so they scale relative to it
+	vars['tile-radius-scale'] = String(a.radius / defaultAppearance.radius);
 
 	// A custom font replaces the theme's Young Serif, and a preview goes back to it when the draft has none
 	if (a.font.kind === 'custom')
