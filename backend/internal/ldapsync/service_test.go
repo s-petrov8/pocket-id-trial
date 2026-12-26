@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/go-ldap/ldap/v3"
 	"github.com/stretchr/testify/assert"
@@ -20,7 +19,6 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/customclaims"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
-	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/storage"
 	"github.com/pocket-id/pocket-id/backend/internal/usergroups"
 	"github.com/pocket-id/pocket-id/backend/internal/users"
@@ -408,44 +406,38 @@ func TestLdapServiceSyncAllReplacesGroupRecreatedUnderSameName(t *testing.T) {
 	assert.Equal(t, "g-new", *groups[0].LdapID)
 }
 
-func TestLdapServiceSyncAllBumpsUpdatedAtOfSoftDeletedUsers(t *testing.T) {
-	service, db := newTestLdapService(t, newFakeLDAPClient(ldapSearchResult(), ldapSearchResult()))
+type recordingAuditLogger struct {
+	nopAuditLogger
 
-	lastSync := datatype.DateTime(time.Now().Add(-time.Hour))
-	goneLdapID := "u-gone"
-	disabledLdapID := "u-disabled"
+	events []auditlogs.Event
+}
 
-	require.NoError(t, db.Create(&model.User{
-		Username:  "gone",
-		Email:     new("gone@example.com"),
-		LdapID:    &goneLdapID,
-		UpdatedAt: &lastSync,
-	}).Error)
+func (l *recordingAuditLogger) Record(_ context.Context, event auditlogs.Event, _ auditlogs.Origin, _ string, _ auditlogs.Data, _ *gorm.DB) {
+	l.events = append(l.events, event)
+}
 
-	require.NoError(t, db.Create(&model.User{
-		Username:  "disabled",
-		Email:     new("disabled@example.com"),
-		LdapID:    &disabledLdapID,
-		Disabled:  true,
-		UpdatedAt: &lastSync,
-	}).Error)
+func TestLdapServiceSyncAllRecordsWhenItEnablesAUserAgain(t *testing.T) {
+	auditLog := &recordingAuditLogger{}
+	service, db := newTestLdapServiceWithAuditLog(t, newFakeLDAPClient(
+		ldapSearchResult(ldapEntry("uid=alice,ou=people,dc=example,dc=com", map[string][]string{
+			"entryUUID": {"u-alice"},
+			"uid":       {"alice"},
+			"mail":      {"alice@example.com"},
+			"givenName": {"Alice"},
+			"sn":        {"Jones"},
+		})),
+		ldapSearchResult(),
+	), auditLog)
+	require.NoError(t, db.Create(&model.User{Username: "alice", Email: new("alice@example.com"), FirstName: "Alice", LastName: "Jones", DisplayName: "Alice Jones", LdapID: new("u-alice"), Disabled: true}).Error)
 
-	err := service.SyncAll(t.Context(), defaultTestLDAPAppConfig())
-	require.NoError(t, err)
+	// The second run finds the user enabled and has nothing to record
+	require.NoError(t, service.SyncAll(t.Context(), defaultTestLDAPAppConfig()))
+	require.NoError(t, service.SyncAll(t.Context(), defaultTestLDAPAppConfig()))
 
-	// The SCIM sync only pushes users whose UpdatedAt is newer than the remote copy, so disabling a user must bump it
-	var gone model.User
-	require.NoError(t, db.First(&gone, "ldap_id = ?", goneLdapID).Error)
-	assert.True(t, gone.Disabled)
-	require.NotNil(t, gone.UpdatedAt)
-	assert.True(t, gone.UpdatedAt.ToTime().After(lastSync.ToTime()))
-
-	// A user that an earlier sync already disabled is unchanged and keeps its timestamp
-	var disabled model.User
-	require.NoError(t, db.First(&disabled, "ldap_id = ?", disabledLdapID).Error)
-	assert.True(t, disabled.Disabled)
-	require.NotNil(t, disabled.UpdatedAt)
-	assert.Equal(t, lastSync.ToTime().Unix(), disabled.UpdatedAt.ToTime().Unix())
+	var user model.User
+	require.NoError(t, db.First(&user, "ldap_id = ?", "u-alice").Error)
+	assert.False(t, user.Disabled)
+	assert.Equal(t, []auditlogs.Event{auditlogs.EventAccountEnabled}, auditLog.events)
 }
 
 func TestLdapServiceSyncAllSkipsUsersWithoutEmailWhenEmailIsRequired(t *testing.T) {
@@ -833,24 +825,28 @@ func TestCollectRemovedMembers(t *testing.T) {
 func newTestLdapService(t *testing.T, client ldapClient) (*Service, *gorm.DB) {
 	t.Helper()
 
+	return newTestLdapServiceWithAuditLog(t, client, nopAuditLogger{})
+}
+
+func newTestLdapServiceWithAuditLog(t *testing.T, client ldapClient, auditLog users.AuditLogger) (*Service, *gorm.DB) {
+	t.Helper()
+
 	db := testutils.NewDatabaseForTest(t)
 
 	fileStorage, err := storage.NewDatabaseStorage(db)
 	require.NoError(t, err)
-	appAssets, err := appassets.New(t.Context(), fileStorage)
+	appAssets, err := appassets.New(t.Context(), db, fileStorage)
 	require.NoError(t, err)
 
 	// The sync is exercised against the real user and group services, so the assertions below can check what actually lands in the database
 	groupsModule := usergroups.New(usergroups.Dependencies{DB: db, AuditLog: nopAuditLogger{}})
-	usersModule, err := users.New(users.Dependencies{
-		DB:              db,
-		FileStorage:     fileStorage,
-		CustomClaims:    customclaims.New(db),
-		AppAssets:       appAssets,
-		AuditLog:        nopAuditLogger{},
-		CleanupDisabled: true,
+	usersModule := users.New(users.Dependencies{
+		DB:           db,
+		FileStorage:  fileStorage,
+		CustomClaims: customclaims.New(db),
+		AppAssets:    appAssets,
+		AuditLog:     auditLog,
 	})
-	require.NoError(t, err)
 
 	svc := newService(Dependencies{
 		DB:          db,

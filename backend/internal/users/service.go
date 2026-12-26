@@ -22,6 +22,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/backchannellogout"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/customclaims"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/emailverification"
@@ -39,6 +40,7 @@ type Service struct {
 	scimSyncScheduler ScimSyncScheduler
 	backchannelLogout *backchannellogout.Service
 	fileStorage       storage.FileStorage
+	cacheStorage      storage.FileStorage
 	emailVerification EmailVerificationSender
 	ownAccountLimiter OwnAccountLimiter
 	auditLog          AuditLogger
@@ -60,6 +62,7 @@ func newService(deps Dependencies) *Service {
 		scimSyncScheduler: deps.ScimSync,
 		backchannelLogout: deps.BackchannelLogout,
 		fileStorage:       deps.FileStorage,
+		cacheStorage:      deps.CacheStorage,
 		emailVerification: deps.EmailVerification,
 		ownAccountLimiter: deps.OwnAccountLimiter,
 		auditLog:          deps.AuditLog,
@@ -127,20 +130,18 @@ func (s *Service) GetProfilePicture(ctx context.Context, userID string) (io.Read
 	}
 
 	// Try default global profile picture
-	if s.appAssets.IsDefaultProfilePictureSet() {
-		reader, size, _, err := s.appAssets.GetAsset(ctx, "default-profile-picture")
-		if err == nil {
-			return reader, size, nil
-		}
-		if !apperror.IsCode(err, apperror.CodeImageNotFound) {
-			return nil, 0, err
-		}
+	reader, size, _, err := s.appAssets.GetAsset(ctx, "default-profile-picture")
+	if err == nil {
+		return reader, size, nil
+	}
+	if !apperror.IsCode(err, apperror.CodeImageNotFound) {
+		return nil, 0, err
 	}
 
 	// Try cached default for initials
 	initials := profilepicture.Initials(user.FirstName, user.LastName, user.Username)
-	defaultPicturePath := path.Join("profile-pictures", "defaults", profilepicture.DefaultPictureFile(initials))
-	file, size, err = s.fileStorage.Open(ctx, defaultPicturePath)
+	defaultPicturePath := path.Join("profile-pictures", initials+".png")
+	file, size, err = s.cacheStorage.Open(ctx, defaultPicturePath)
 	if err == nil {
 		return file, size, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -157,13 +158,13 @@ func (s *Service) GetProfilePicture(ctx context.Context, userID string) (io.Read
 	defaultPictureBytes := defaultPicture.Bytes()
 	//#nosec G118 - We use a background context as this is running in background
 	// nolint:contextcheck
-	go func() {
+	background.Go(func() {
 		// Use bytes.NewReader because we need an io.ReadSeeker
-		rErr := s.fileStorage.Save(context.Background(), defaultPicturePath, bytes.NewReader(defaultPictureBytes))
+		rErr := s.cacheStorage.Save(context.Background(), defaultPicturePath, bytes.NewReader(defaultPictureBytes))
 		if rErr != nil {
 			slog.Error("Failed to cache default profile picture", slog.String("initials", initials), slog.Any("error", rErr))
 		}
-	}()
+	})
 
 	return io.NopCloser(bytes.NewReader(defaultPictureBytes)), int64(len(defaultPictureBytes)), nil
 }
@@ -285,18 +286,6 @@ func (s *Service) deleteUserInternal(ctx context.Context, cfg *appconfig.AppConf
 		}
 	}
 
-	// Remember the user's groups before the delete cascades their memberships away
-	var groupIDs []string
-	err = tx.
-		WithContext(ctx).
-		Table("user_groups_users").
-		Where("user_id = ?", userID).
-		Pluck("user_group_id", &groupIDs).
-		Error
-	if err != nil {
-		return fmt.Errorf("failed to load user groups of user to delete: %w", err)
-	}
-
 	// Record the deletion first, so the username is kept on this entry as well
 	s.auditLog.Record(ctx, auditlogs.EventAccountDeleted, origin, userID, nil, tx)
 	err = s.auditLog.KeepUsername(ctx, userID, user.Username, tx)
@@ -307,12 +296,6 @@ func (s *Service) deleteUserInternal(ctx context.Context, cfg *appconfig.AppConf
 	err = tx.WithContext(ctx).Delete(&user).Error
 	if err != nil {
 		return fmt.Errorf("failed to delete user: %w", err)
-	}
-
-	// Bump the UpdatedAt of the groups the user was in, so the SCIM sync pushes the groups without the deleted member
-	err = s.touchUserGroups(ctx, tx, groupIDs)
-	if err != nil {
-		return fmt.Errorf("failed to update user groups timestamp: %w", err)
 	}
 
 	return nil
@@ -352,11 +335,14 @@ func (s *Service) createUserInternal(ctx context.Context, input dto.UserCreateDt
 		return model.User{}, apperror.MissingField("email")
 	}
 
+	// Lock the groups the user joins, like a change of a group's members does, so that change cannot remove the new membership
 	var userGroups []model.UserGroup
 	if len(input.UserGroupIds) > 0 {
 		err := tx.
 			WithContext(ctx).
+			Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 			Where("id IN ?", input.UserGroupIds).
+			Order("id").
 			Find(&userGroups).
 			Error
 		if err != nil {
@@ -383,7 +369,7 @@ func (s *Service) createUserInternal(ctx context.Context, input dto.UserCreateDt
 		user.LdapID = &input.LdapID
 	}
 
-	err := tx.WithContext(ctx).Create(&user).Error
+	err := tx.WithContext(ctx).Omit("UserGroups.*").Create(&user).Error
 	if errors.Is(err, gorm.ErrDuplicatedKey) {
 		// Do not follow this path if we're using LDAP, as we don't want to roll-back the transaction here
 		if !isLdapSync {
@@ -399,13 +385,10 @@ func (s *Service) createUserInternal(ctx context.Context, input dto.UserCreateDt
 		return model.User{}, err
 	}
 
-	// Bump the UpdatedAt timestamp of the groups the new user was added to
-	// This is necessary for SCIM to work with the newly-created user, or groups may not be synced via SCIM
-	if len(userGroups) > 0 {
-		err = s.touchUserGroups(ctx, tx, userGroupIDs(userGroups))
-		if err != nil {
-			return model.User{}, err
-		}
+	// Insert only the user ID so the preferences start at the defaults the schema sets
+	err = tx.WithContext(ctx).Select("UserID").Create(&model.UserPreference{UserID: user.ID}).Error
+	if err != nil {
+		return model.User{}, err
 	}
 
 	// The signup and admins record the accounts they create themselves, but the LDAP sync has no request to record it with
@@ -431,15 +414,6 @@ func (s *Service) createUserInternal(ctx context.Context, input dto.UserCreateDt
 	return user, nil
 }
 
-func userGroupIDs(groups []model.UserGroup) []string {
-	ids := make([]string, len(groups))
-	for i, group := range groups {
-		ids[i] = group.ID
-	}
-
-	return ids
-}
-
 func (s *Service) applyDefaultGroups(ctx context.Context, user *model.User, tx *gorm.DB, cfg *appconfig.AppConfigModel) error {
 	var groupIDs []string
 	v := cfg.SignupDefaultUserGroupIDs
@@ -449,9 +423,12 @@ func (s *Service) applyDefaultGroups(ctx context.Context, user *model.User, tx *
 			return fmt.Errorf("invalid SignupDefaultUserGroupIDs JSON: %w", err)
 		}
 		if len(groupIDs) > 0 {
+			// Lock the groups like for the groups given for the user
 			var groups []model.UserGroup
 			err = tx.WithContext(ctx).
+				Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).
 				Where("id IN ?", groupIDs).
+				Order("id").
 				Find(&groups).
 				Error
 			if err != nil {
@@ -460,46 +437,15 @@ func (s *Service) applyDefaultGroups(ctx context.Context, user *model.User, tx *
 
 			err = tx.WithContext(ctx).
 				Model(user).
+				Omit("UserGroups.*").
 				Association("UserGroups").
 				Replace(groups)
 			if err != nil {
 				return fmt.Errorf("failed to associate default user groups: %w", err)
 			}
-
-			// Bump the groups' UpdatedAt so the SCIM sync picks up the new
-			// membership (see touchUserGroups for details).
-			touchIDs := make([]string, len(groups))
-			for i := range groups {
-				touchIDs[i] = groups[i].ID
-			}
-			if err := s.touchUserGroups(ctx, tx, touchIDs); err != nil {
-				return fmt.Errorf("failed to update default user groups timestamp: %w", err)
-			}
 		}
 	}
 	return nil
-}
-
-// touchUserGroups updates the UpdatedAt timestamp of the given user groups.
-//
-// Group membership is stored in the user_groups_users join table, so adding or
-// removing a member does not modify the group row itself. The SCIM sync only
-// re-pushes a group to the provider when its UpdatedAt is not older than the
-// remote resource's last-modified time, so any code path that changes a group's
-// membership must bump this timestamp explicitly. Otherwise the membership
-// change is never synced to the SCIM provider.
-func (s *Service) touchUserGroups(ctx context.Context, tx *gorm.DB, ids []string) error {
-	if len(ids) == 0 {
-		return nil
-	}
-
-	now := datatype.DateTime(time.Now())
-	return tx.
-		WithContext(ctx).
-		Model(&model.UserGroup{}).
-		Where("id IN ?", ids).
-		Update("updated_at", now).
-		Error
 }
 
 func (s *Service) applyDefaultCustomClaims(ctx context.Context, user *model.User, tx *gorm.DB, cfg *appconfig.AppConfigModel) error {
@@ -588,6 +534,13 @@ func (s *Service) UpdateUser(ctx context.Context, cfg *appconfig.AppConfigModel,
 	emailChanged := updatedUser.Email != nil && (locked.Email == nil || *locked.Email != *updatedUser.Email)
 	if !isLdapSync && ((!updateOwnUser && (locked.IsAdmin || updatedUser.IsAdmin)) || (updateOwnUser && locked.IsAdmin && emailChanged)) {
 		if err := origin.Principal.RequireAdminAccess(); err != nil {
+			return model.User{}, err
+		}
+	}
+
+	// A login code mailed to the new address signs in to the whole account, which is more than a key or token that may edit the profile was given
+	if updateOwnUser && emailChanged {
+		if err := origin.Principal.RequireSession(); err != nil {
 			return model.User{}, err
 		}
 	}
@@ -824,11 +777,54 @@ func (s *Service) updateUserInternal(ctx context.Context, cfg *appconfig.AppConf
 	return user, nil
 }
 
+// GetPreferences returns the user's preferences
+func (s *Service) GetPreferences(ctx context.Context, userID string) (preference model.UserPreference, err error) {
+	err = s.db.WithContext(ctx).Where("user_id = ?", userID).First(&preference).Error
+	return preference, err
+}
+
+// UpdatePreferences applies the update to the user's preferences
+func (s *Service) UpdatePreferences(ctx context.Context, userID string, update dto.Update[dto.UserPreferencesDto]) (model.UserPreference, error) {
+	tx := s.db.Begin()
+	defer func() {
+		tx.Rollback()
+	}()
+
+	// Lock the row so a PATCH merges onto the state it saves over
+	var preference model.UserPreference
+	err := tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Where("user_id = ?", userID).First(&preference).Error
+	if err != nil {
+		return model.UserPreference{}, err
+	}
+
+	// Apply the update to the locked row
+	updated, err := update(preference)
+	if err != nil {
+		return model.UserPreference{}, err
+	}
+	preference.SignInNotifications = updated.SignInNotifications
+	preference.APIKeyExpiryEmails = updated.APIKeyExpiryEmails
+	preference.EmailLoginCodes = updated.EmailLoginCodes
+	preference.PinnedApps = updated.PinnedApps
+	err = tx.WithContext(ctx).Save(&preference).Error
+	if err != nil {
+		return model.UserPreference{}, err
+	}
+
+	return preference, tx.Commit().Error
+}
+
 func (s *Service) UpdateUserGroups(ctx context.Context, id string, userGroupIds []string, origin auditlogs.Origin) (user model.User, err error) {
 	tx := s.db.Begin()
 	defer func() {
 		tx.Rollback()
 	}()
+
+	// Lock the groups the user leaves or joins, like a change of a group's members does, so neither change puts back a membership the other one removed
+	err = lockGroupsOfUser(ctx, tx, id, userGroupIds)
+	if err != nil {
+		return model.User{}, err
+	}
 
 	user, err = s.getUserInternal(ctx, id, tx)
 	if err != nil {
@@ -855,30 +851,19 @@ func (s *Service) UpdateUserGroups(ctx context.Context, id string, userGroupIds 
 	err = tx.
 		WithContext(ctx).
 		Model(&user).
+		Omit("UserGroups.*").
 		Association("UserGroups").
 		Replace(groups)
 	if err != nil {
 		return model.User{}, err
 	}
 
-	// Save the updated user
-	err = tx.WithContext(ctx).Save(&user).Error
-	if err != nil {
-		return model.User{}, err
-	}
-
-	// Bump the UpdatedAt of every group the user joined or left, so the SCIM sync pushes the new membership
-	err = s.touchUserGroups(ctx, tx, append(userGroupIDs(previousGroups), userGroupIDs(groups)...))
-	if err != nil {
-		return model.User{}, err
-	}
-
 	joined, left := utils.Changes(previousGroups, groups, func(group model.UserGroup) string { return group.ID })
 	for _, group := range joined {
-		s.auditLog.Record(ctx, auditlogs.EventGroupMemberAdded, origin, id, auditlogs.Data{"groupName": group.FriendlyName}, tx)
+		s.auditLog.Record(ctx, auditlogs.EventGroupMemberAdded, origin, id, auditlogs.Data{"groupID": group.ID, "groupName": group.FriendlyName}, tx)
 	}
 	for _, group := range left {
-		s.auditLog.Record(ctx, auditlogs.EventGroupMemberRemoved, origin, id, auditlogs.Data{"groupName": group.FriendlyName}, tx)
+		s.auditLog.Record(ctx, auditlogs.EventGroupMemberRemoved, origin, id, auditlogs.Data{"groupID": group.ID, "groupName": group.FriendlyName}, tx)
 	}
 
 	err = tx.Commit().Error
@@ -896,6 +881,37 @@ func (s *Service) UpdateUserGroups(ctx context.Context, id string, userGroupIds 
 	}
 
 	return user, nil
+}
+
+// lockGroupsOfUser locks the current groups of the user and the requested ones, ordered by ID so concurrent calls do not deadlock
+// It locks again until it holds every current group, since the user may have joined another group before the first locks were taken
+// Those later locks are out of order, but they are only needed in that rare case, and Postgres aborts one of the transactions should they deadlock
+func lockGroupsOfUser(ctx context.Context, tx *gorm.DB, userID string, requestedGroupIDs []string) error {
+	locked := map[string]struct{}{}
+	toLock := slices.Clone(requestedGroupIDs)
+	for {
+		var currentGroupIDs []string
+		err := tx.WithContext(ctx).Table("user_groups_users").Where("user_id = ?", userID).Pluck("user_group_id", &currentGroupIDs).Error
+		if err != nil {
+			return err
+		}
+		toLock = slices.DeleteFunc(append(toLock, currentGroupIDs...), func(id string) bool {
+			_, ok := locked[id]
+			return ok
+		})
+		if len(toLock) == 0 {
+			return nil
+		}
+
+		err = tx.WithContext(ctx).Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).Select("id").Where("id IN ?", toLock).Order("id").Find(&[]model.UserGroup{}).Error
+		if err != nil {
+			return err
+		}
+		for _, id := range toLock {
+			locked[id] = struct{}{}
+		}
+		toLock = nil
+	}
 }
 
 func (s *Service) checkDuplicatedFields(ctx context.Context, user model.User, tx *gorm.DB) error {
@@ -950,7 +966,7 @@ func (s *Service) ResetProfilePicture(ctx context.Context, userID string) error 
 
 // disableUserInternal disables a user within an existing transaction
 func (s *Service) disableUserInternal(ctx context.Context, tx *gorm.DB, userID string, origin auditlogs.Origin) error {
-	// Bump UpdatedAt so the SCIM sync pushes the disabled state, but only when the user was still enabled
+	// Only a user who is still enabled is changed, so the audit entry is recorded once
 	result := tx.
 		WithContext(ctx).
 		Model(&model.User{}).

@@ -2,7 +2,10 @@ package oidc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/claimmappingpolicy"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
+	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
@@ -376,6 +380,33 @@ func TestNarrowInteractionScopes(t *testing.T) {
 	})
 }
 
+func TestAuthorizationServiceConcurrentConsents(t *testing.T) {
+	testutils.ForEachDatabase(t, func(t *testing.T, db *gorm.DB) {
+		user := model.User{Username: "test-user"}
+		require.NoError(t, db.Create(&user).Error)
+		client := model.OidcClient{Name: "Test Client"}
+		require.NoError(t, db.Create(&client).Error)
+		service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, &fakeAuditLogger{}, userAccess(nil))
+
+		// Consents of the same user in several tabs all succeed and keep every scope
+		scopes := make([]string, 10)
+		var wg sync.WaitGroup
+		errs := make([]error, len(scopes))
+		for i := range scopes {
+			scopes[i] = fmt.Sprintf("scope-%d", i)
+			wg.Go(func() {
+				_, errs[i] = service.consent(t.Context(), user.ID, client.ID, []string{scopes[i]})
+			})
+		}
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+
+		var authorizedClient model.UserAuthorizedOidcClient
+		require.NoError(t, db.First(&authorizedClient, "user_id = ? AND client_id = ?", user.ID, client.ID).Error)
+		require.ElementsMatch(t, scopes, authorizedClient.Scope)
+	})
+}
+
 func TestAuthorizationServiceConsentMergesAudienceQualifiedScopeKeys(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
 	require.NoError(t, claimmappingpolicy.Bootstrap(t.Context(), db))
@@ -496,6 +527,40 @@ func TestAuthorizationServiceRequiresReauthenticationForAdminAccess(t *testing.T
 			require.Equal(t, tt.wantReauthentication, authorization.RequiresInteraction)
 		})
 	}
+}
+
+func TestAuthorizationServiceNamesTheRequestedAPI(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	const (
+		userID   = "test-user"
+		clientID = "test-client"
+		api      = "https://api-a.example.com"
+	)
+	service := newAuthorizationService(db, newInteractionSessionService(db), newClaimsService(db, nil, "", nil, appconfig.StaticResolver{}), nil, nil, userAccess(map[string][]string{api: {}}))
+	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: clientID}, Name: "Test Client"}).Error)
+
+	// A request for an API without any of its permissions would otherwise look like a plain sign-in
+	for id, parameters := range map[string]map[string]string{
+		"with-api":      {"scope": "openid", "resource": api},
+		"plain-sign-in": {"scope": "openid"},
+	} {
+		require.NoError(t, db.Create(&InteractionSession{
+			Base:            model.Base{ID: id},
+			Scopes:          datatype.StringList{"openid"},
+			ClientID:        clientID,
+			ConsentRequired: true,
+			RequestedAt:     datatype.DateTime(time.Now().UTC()),
+			Parameters:      parameters,
+		}).Error)
+	}
+
+	interaction, err := service.getInteractionSession(t.Context(), "with-api", userID)
+	require.NoError(t, err)
+	require.Equal(t, &dto.RequestedAPIDto{Name: "API " + api, Audience: api}, interaction.API)
+
+	interaction, err = service.getInteractionSession(t.Context(), "plain-sign-in", userID)
+	require.NoError(t, err)
+	require.Nil(t, interaction.API)
 }
 
 func TestAuthorizationServiceRequiresConsentForScopelessAPIAccess(t *testing.T) {

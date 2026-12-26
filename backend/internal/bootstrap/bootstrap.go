@@ -12,14 +12,18 @@ import (
 	"github.com/italypaleale/go-kit/servicerunner"
 	"gorm.io/gorm"
 
-	"github.com/pocket-id/pocket-id/backend/internal/api"
 	"github.com/pocket-id/pocket-id/backend/internal/appassets"
-	"github.com/pocket-id/pocket-id/backend/internal/claimmappingpolicy"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/instanceid"
 	"github.com/pocket-id/pocket-id/backend/internal/outbound"
 	"github.com/pocket-id/pocket-id/backend/internal/storage"
+	"github.com/pocket-id/pocket-id/backend/internal/version"
 )
+
+// backgroundWorkTimeout bounds how long shutdown waits for the requests and the work they left running
+// Together with the drain and the actor host's own grace period, shutdown stays within the 30 seconds Kubernetes allows by default
+const backgroundWorkTimeout = 5 * time.Second
 
 func Bootstrap(ctx context.Context) error {
 	// List of services to run
@@ -35,7 +39,14 @@ func Bootstrap(ctx context.Context) error {
 	}
 	shutdowns.Add(shutdownFns...)
 
-	slog.InfoContext(ctx, "Pocket ID is starting", slog.String("version", common.Version))
+	slog.InfoContext(ctx, "Pocket ID is starting", slog.String("version", version.Current))
+
+	// Answer HTTP requests right away, so a liveness probe passes while the database is migrated
+	server, err := startServer(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to start the HTTP server: %w", err)
+	}
+	defer server.close()
 
 	outboundClients, err := outbound.New(&common.EnvConfig)
 	if err != nil {
@@ -75,20 +86,26 @@ func Bootstrap(ctx context.Context) error {
 		}
 	}()
 
+	// Open the cache folder, which only holds files that can be downloaded or rendered again and may be local to this replica
+	cacheStorage, err := storage.NewFilesystemStorage(common.EnvConfig.CachePath)
+	if err != nil {
+		return fmt.Errorf("failed to initialize the cache folder: %w", err)
+	}
+	defer func() {
+		closeErr := cacheStorage.Close()
+		if closeErr != nil {
+			slog.ErrorContext(ctx, "Failed to close the cache folder", slog.Any("error", closeErr))
+		}
+	}()
+
 	// Init application assets like images and fonts
-	appAssetsModule, err := appassets.New(ctx, fileStorage)
+	appAssetsModule, err := appassets.New(ctx, db, fileStorage)
 	if err != nil {
 		return err
 	}
 
-	// Init built-in claim policy mapping
-	err = claimmappingpolicy.Bootstrap(ctx, db)
-	if err != nil {
-		return err
-	}
-
-	// Init the built-in API that lets OAuth clients call Pocket ID's own API
-	err = api.Bootstrap(ctx, db, common.EnvConfig.AppURL)
+	// Init the built-in claim mapping policy and the built-in API that lets OAuth clients call Pocket ID's own API
+	err = bootstrapBuiltInData(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -101,7 +118,6 @@ func Bootstrap(ctx context.Context) error {
 		EnvConfig:   &common.EnvConfig,
 		InstanceID:  instanceID,
 		HttpClient:  httpClient,
-		DB:          db,
 		FileStorage: fileStorage,
 	}
 	actors, rateLimitServices, err := NewActors(actorsOpts)
@@ -110,11 +126,13 @@ func Bootstrap(ctx context.Context) error {
 	}
 
 	// Run the actor host as a background service and get a "ready" signal that other services can wait on
-	actorsRun, actorsReady := actorsRunServiceFn(actors)
+	// It stops only after the router, which still serves requests while it drains
+	routerStopped := make(chan struct{})
+	actorsRun, actorsReady := actorsRunServiceFn(actors, routerStopped)
 	services = append(services, actorsRun)
 
 	// Create all services
-	svc, err := initServices(ctx, db, instanceID, actors, httpClient, outboundClients, appAssetsModule, fileStorage, rateLimitServices)
+	svc, err := initServices(ctx, db, instanceID, actors, httpClient, outboundClients, appAssetsModule, fileStorage, cacheStorage, rateLimitServices)
 	if err != nil {
 		return fmt.Errorf("failed to initialize services: %w", err)
 	}
@@ -125,23 +143,37 @@ func Bootstrap(ctx context.Context) error {
 		services = append(services, svc.geoLiteModule.Run)
 	}
 
+	// Keep up with the names and icons of passkey authenticators that the cluster downloads
+	services = append(services, svc.webauthnModule.Run)
+
 	// Init the router
 	// The rate-limit middleware invokes the actor host with each request's own context, so the setup context is intentionally not threaded through the router
 	//nolint:contextcheck
-	router, err := initRouter(svc, rateLimitServices)
+	router, err := initRouter(svc, rateLimitServices, server)
 	if err != nil {
 		return fmt.Errorf("failed to initialize router: %w", err)
 	}
 
 	// The router must wait on the actor host being ready, since the rate-limit middleware invokes actors
-	services = append(services, actorsReady.Await(router))
+	routerRun := actorsReady.Await(router)
+	services = append(services, func(ctx context.Context) error {
+		defer close(routerStopped)
+		err := routerRun(ctx)
+
+		// Let the requests and the work they left running finish before the actor host stops, such as sending an email the response already reported as sent
+		waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), backgroundWorkTimeout)
+		defer cancel()
+		if background.Wait(waitCtx) != nil {
+			slog.WarnContext(ctx, "Stopping before the background work finished", slog.Duration("timeout", backgroundWorkTimeout))
+		}
+		return err
+	})
 
 	// Run all background services
 	// This call blocks until the context is canceled
 	err = servicerunner.NewServiceRunner(services...).Run(ctx)
 	if errors.Is(err, components.ErrClusterFull) {
-		// TODO: Once HA mode is supported, add a note about enabling it
-		return errors.New("it appears that there's already one instance of Pocket ID running - running multiple replicas is not (yet) supported")
+		return errors.New("it appears that there's already one instance of Pocket ID running - set HA_ENABLED=true to run multiple replicas")
 	} else if err != nil {
 		return fmt.Errorf("failed to run services: %w", err)
 	}
@@ -153,9 +185,20 @@ func Bootstrap(ctx context.Context) error {
 }
 
 // actorsRunServiceFn wraps the actor host's Run method in a background service and returns a "ready" signal that other services can wait on
-func actorsRunServiceFn(actors francishost.Host) (servicerunner.Service, *servicerunner.Ready) {
+// The host keeps running until stop is closed instead of stopping with the other services, so the requests served until then can still use it
+func actorsRunServiceFn(actors francishost.Host, stop <-chan struct{}) (servicerunner.Service, *servicerunner.Ready) {
 	actorsReady := servicerunner.NewReady()
-	fn := func(ctx context.Context) error {
+	fn := func(parentCtx context.Context) error {
+		ctx, cancel := context.WithCancel(context.WithoutCancel(parentCtx))
+		defer cancel()
+		go func() {
+			select {
+			case <-stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+
 		runErrCh := make(chan error, 1)
 		go func() {
 			runErrCh <- actors.Run(ctx)
@@ -170,14 +213,22 @@ func actorsRunServiceFn(actors francishost.Host) (servicerunner.Service, *servic
 			// Run returned with an error
 			return runErr
 		case <-ctx.Done():
-			// Context canceled
-			return ctx.Err()
+			// Stopped before it became ready, which Run still has to wind down before the database closes
+			err := <-runErrCh
+			if errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
 		}
 
 		// Now the actor host is running
 		// This goroutine must stay up until the actor host returns
-		// Here, context cancellation will surface through this channel too
-		return <-runErrCh
+		// Here, a stop will surface through this channel too, as a cancellation that isn't an error
+		err := <-runErrCh
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return nil
+		}
+		return err
 	}
 
 	return fn, actorsReady
@@ -185,7 +236,7 @@ func actorsRunServiceFn(actors francishost.Host) (servicerunner.Service, *servic
 
 func InitStorage(ctx context.Context, db *gorm.DB) (fileStorage storage.FileStorage, err error) {
 	switch common.EnvConfig.FileBackend {
-	case storage.TypeFileSystem:
+	case storage.TypeFileSystem, storage.SharedFileSystem:
 		fileStorage, err = storage.NewFilesystemStorage(common.EnvConfig.UploadPath)
 	case storage.TypeDatabase:
 		fileStorage, err = storage.NewDatabaseStorage(db)

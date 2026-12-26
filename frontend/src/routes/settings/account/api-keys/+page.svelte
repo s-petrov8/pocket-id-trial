@@ -74,8 +74,8 @@
 		return [expiry, lastUsed].filter(Boolean).join(' · ');
 	}
 
-	async function fetchKeys(options: ListRequestOptions) {
-		const res = await apiKeyService.list(options);
+	async function fetchKeys(options: ListRequestOptions, signal: AbortSignal) {
+		const res = await apiKeyService.list(options, signal);
 		empty = res.pagination.totalItems === 0;
 		return res;
 	}
@@ -212,7 +212,7 @@
 				</Button>
 				<Button variant="link" class="gap-1" href={docsUrl} target="_blank" rel="noreferrer">
 					{m.docs()}
-					<ArrowUpRightIcon />
+					<ArrowUpRightIcon class="rtl:-scale-x-100" />
 				</Button>
 			{/snippet}
 		</EmptyList>

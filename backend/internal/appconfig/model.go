@@ -2,19 +2,14 @@ package appconfig
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/italypaleale/go-kit/utils"
-)
-
-const (
-	LoginNotificationDisabled           = "disabled"
-	LoginNotificationAlways             = "always"
-	LoginNotificationIPAndUserAgent     = "ipAndUserAgent"
-	LoginNotificationBrowserRecognition = "browserRecognition"
+	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 )
 
 const (
@@ -38,19 +33,16 @@ type AppConfigModel struct {
 	SignupDefaultUserGroupIDs AppConfigValue `json:"signupDefaultUserGroupIDs" env:"SIGNUP_DEFAULT_USER_GROUP_IDS"` // JSON-encoded array of strings
 	SignupDefaultCustomClaims AppConfigValue `json:"signupDefaultCustomClaims" env:"SIGNUP_DEFAULT_CUSTOM_CLAIMS"`  // JSON-encoded array of {key:string,value:string}
 	// Email
-	RequireUserEmail                           AppConfigValue `json:"requireUserEmail" env:"REQUIRE_USER_EMAIL" type:"bool" public:"true"`
-	SmtpHost                                   AppConfigValue `json:"smtpHost" env:"SMTP_HOST"`
-	SmtpPort                                   AppConfigValue `json:"smtpPort" env:"SMTP_PORT"`
-	SmtpFrom                                   AppConfigValue `json:"smtpFrom" env:"SMTP_FROM"`
-	SmtpUser                                   AppConfigValue `json:"smtpUser" env:"SMTP_USER"`
-	SmtpPassword                               AppConfigValue `json:"smtpPassword" env:"SMTP_PASSWORD" sensitive:"true"`
-	SmtpTls                                    AppConfigValue `json:"smtpTls" env:"SMTP_TLS"`
-	SmtpSkipCertVerify                         AppConfigValue `json:"smtpSkipCertVerify" env:"SMTP_SKIP_CERT_VERIFY" type:"bool"`
-	EmailLoginNotificationMode                 AppConfigValue `json:"emailLoginNotificationMode" env:"EMAIL_LOGIN_NOTIFICATION_MODE"`
-	EmailOneTimeAccessAsUnauthenticatedEnabled AppConfigValue `json:"emailOneTimeAccessAsUnauthenticatedEnabled" env:"EMAIL_ONE_TIME_ACCESS_AS_UNAUTHENTICATED_ENABLED" type:"bool" public:"true"`
-	EmailOneTimeAccessAsAdminEnabled           AppConfigValue `json:"emailOneTimeAccessAsAdminEnabled" env:"EMAIL_ONE_TIME_ACCESS_AS_ADMIN_ENABLED" type:"bool" public:"true"`
-	EmailApiKeyExpirationEnabled               AppConfigValue `json:"emailApiKeyExpirationEnabled" env:"EMAIL_API_KEY_EXPIRATION_ENABLED" type:"bool"`
-	EmailVerification                          AppConfigValue `json:"emailVerification" env:"EMAIL_VERIFICATION" public:"true"`
+	RequireUserEmail   AppConfigValue `json:"requireUserEmail" env:"REQUIRE_USER_EMAIL" type:"bool" public:"true"`
+	SmtpEnabled        AppConfigValue `json:"smtpEnabled" env:"SMTP_ENABLED" type:"bool" public:"true"`
+	SmtpHost           AppConfigValue `json:"smtpHost" env:"SMTP_HOST"`
+	SmtpPort           AppConfigValue `json:"smtpPort" env:"SMTP_PORT"`
+	SmtpFrom           AppConfigValue `json:"smtpFrom" env:"SMTP_FROM"`
+	SmtpUser           AppConfigValue `json:"smtpUser" env:"SMTP_USER"`
+	SmtpPassword       AppConfigValue `json:"smtpPassword" env:"SMTP_PASSWORD" sensitive:"true"`
+	SmtpTls            AppConfigValue `json:"smtpTls" env:"SMTP_TLS"`
+	SmtpSkipCertVerify AppConfigValue `json:"smtpSkipCertVerify" env:"SMTP_SKIP_CERT_VERIFY" type:"bool"`
+	EmailVerification  AppConfigValue `json:"emailVerification" env:"EMAIL_VERIFICATION" public:"true"`
 	// LDAP
 	LdapEnabled                        AppConfigValue `json:"ldapEnabled" env:"LDAP_ENABLED" type:"bool" public:"true"`
 	LdapUrl                            AppConfigValue `json:"ldapUrl" env:"LDAP_URL"`
@@ -79,6 +71,9 @@ type AppConfigModel struct {
 	WebauthnAllowSyncedPasskeys     AppConfigValue `json:"webauthnAllowSyncedPasskeys" env:"WEBAUTHN_ALLOW_SYNCED_PASSKEYS" type:"bool"`
 	WebauthnAuthenticatorAttachment AppConfigValue `json:"webauthnAuthenticatorAttachment" env:"WEBAUTHN_AUTHENTICATOR_ATTACHMENT"`
 	WebauthnAttestation             AppConfigValue `json:"webauthnAttestation" env:"WEBAUTHN_ATTESTATION"`
+	// Other ways to sign in
+	EmailOneTimeAccessAsUnauthenticatedEnabled AppConfigValue `json:"emailOneTimeAccessAsUnauthenticatedEnabled" env:"EMAIL_ONE_TIME_ACCESS_AS_UNAUTHENTICATED_ENABLED" type:"bool" public:"true"`
+	DeviceLoginEnabled                         AppConfigValue `json:"deviceLoginEnabled" env:"DEVICE_LOGIN_ENABLED" type:"bool" public:"true"`
 	// OIDC
 	CIMDURLAllowlist           AppConfigValue `json:"cimdUrlAllowlist" env:"CIMD_URL_ALLOWLIST"` // JSON-encoded array of strings
 	AutoCreateOIDCClientSecret AppConfigValue `json:"autoCreateOidcClientSecret" env:"AUTO_CREATE_OIDC_CLIENT_SECRET" type:"bool"`
@@ -148,19 +143,16 @@ func getDefaultConfig() *AppConfigModel {
 		SignupDefaultCustomClaims: "[]",
 		Appearance:                "{}",
 		// Email
-		RequireUserEmail:           "true",
-		SmtpHost:                   "",
-		SmtpPort:                   "",
-		SmtpFrom:                   "",
-		SmtpUser:                   "",
-		SmtpPassword:               "",
-		SmtpTls:                    "none",
-		SmtpSkipCertVerify:         "false",
-		EmailLoginNotificationMode: LoginNotificationDisabled,
-		EmailOneTimeAccessAsUnauthenticatedEnabled: "false",
-		EmailOneTimeAccessAsAdminEnabled:           "false",
-		EmailApiKeyExpirationEnabled:               "false",
-		EmailVerification:                          EmailVerificationDisabled,
+		RequireUserEmail:   "true",
+		SmtpEnabled:        "false",
+		SmtpHost:           "",
+		SmtpPort:           "",
+		SmtpFrom:           "",
+		SmtpUser:           "",
+		SmtpPassword:       "",
+		SmtpTls:            "none",
+		SmtpSkipCertVerify: "false",
+		EmailVerification:  EmailVerificationDisabled,
 		// LDAP
 		LdapEnabled:                        "false",
 		LdapUrl:                            "",
@@ -189,6 +181,9 @@ func getDefaultConfig() *AppConfigModel {
 		WebauthnAllowSyncedPasskeys:     "true",
 		WebauthnAuthenticatorAttachment: "any",
 		WebauthnAttestation:             "none",
+		// Other ways to sign in
+		EmailOneTimeAccessAsUnauthenticatedEnabled: "false",
+		DeviceLoginEnabled:                         "true",
 		// OIDC
 		CIMDURLAllowlist:           "[]",
 		AutoCreateOIDCClientSecret: "true",
@@ -198,22 +193,36 @@ func getDefaultConfig() *AppConfigModel {
 	}
 }
 
-// applyDefaults fills empty properties from the default configuration and reports whether the model changed
-func (m *AppConfigModel) applyDefaults() bool {
+// applyDefaults fills the empty properties from the default configuration
+func (m *AppConfigModel) applyDefaults() {
 	defaults := reflect.ValueOf(getDefaultConfig()).Elem()
 	values := reflect.ValueOf(m).Elem()
-	changed := false
-
 	for i := range values.NumField() {
-		if values.Field(i).String() != "" || defaults.Field(i).String() == "" {
-			continue
+		if values.Field(i).String() == "" {
+			values.Field(i).Set(defaults.Field(i))
 		}
-
-		values.Field(i).Set(defaults.Field(i))
-		changed = true
 	}
+}
 
-	return changed
+// configFromMap returns the model with the properties in values, keyed by their field name, leaving out the ones this version does not know
+// The actor state and responses use the field names, because Francis encodes them with msgpack, which names a struct field after it
+func configFromMap(values map[string]string) *AppConfigModel {
+	cfg := &AppConfigModel{}
+	rv := reflect.ValueOf(cfg).Elem()
+	for i := range rv.NumField() {
+		rv.Field(i).SetString(values[rv.Type().Field(i).Name])
+	}
+	return cfg
+}
+
+// toMap returns the properties keyed by their field name
+func (m *AppConfigModel) toMap() map[string]string {
+	rv := reflect.ValueOf(m).Elem()
+	values := make(map[string]string, rv.NumField())
+	for i := range rv.NumField() {
+		values[rv.Type().Field(i).Name] = rv.Field(i).String()
+	}
+	return values
 }
 
 // Update sets configuration properties from the provided key-value pairs
@@ -238,6 +247,11 @@ func (m *AppConfigModel) Update(values map[string]string) error {
 		}
 		if fieldIdx < 0 {
 			return AppConfigKeyNotFoundError{field: key}
+		}
+
+		// The prefix marks the encrypted secrets in the saved config, so a plaintext value carrying it would be taken for one
+		if strings.HasPrefix(value, encryptedSecretPrefix) {
+			return apperror.ValidationMessage(fmt.Sprintf("The value of %s cannot start with %q", key, encryptedSecretPrefix))
 		}
 
 		// An empty string means we use the default value for the property

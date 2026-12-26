@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/pocket-id/pocket-id/backend/internal/appassets"
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
@@ -37,7 +38,7 @@ func newTestUserServiceOn(t *testing.T, db *gorm.DB) *Service {
 
 	fileStorage, err := storage.NewDatabaseStorage(db)
 	require.NoError(t, err)
-	appAssets, err := appassets.New(t.Context(), fileStorage)
+	appAssets, err := appassets.New(t.Context(), db, fileStorage)
 	require.NoError(t, err)
 
 	return newService(Dependencies{
@@ -69,14 +70,6 @@ func createTestGroup(t *testing.T, db *gorm.DB, name, friendlyName string) model
 
 	group := model.UserGroup{Name: name, FriendlyName: friendlyName}
 	require.NoError(t, db.Create(&group).Error)
-	return group
-}
-
-func getTestGroup(t *testing.T, db *gorm.DB, id string) model.UserGroup {
-	t.Helper()
-
-	var group model.UserGroup
-	require.NoError(t, db.Preload("Users").First(&group, "id = ?", id).Error)
 	return group
 }
 
@@ -130,112 +123,60 @@ func TestCanEditOwnProfilePicture(t *testing.T) {
 	assert.True(t, canEditOwnProfilePicture(cfg("false", "true"), &model.User{}))
 }
 
-func TestCreateUserBumpsGroupUpdatedAt(t *testing.T) {
-	config := &appconfig.AppConfigModel{RequireUserEmail: "false"}
+func TestCreateUserJoinsTheGivenOrTheDefaultGroups(t *testing.T) {
 	userService := newTestUserService(t)
+	defaultGroup := createTestGroup(t, userService.db, "default", "Default")
+	givenGroup := createTestGroup(t, userService.db, "given", "Given")
 
-	group := createTestGroup(t, userService.db, "members", "Members")
-	require.Nil(t, group.UpdatedAt, "a freshly created group has no UpdatedAt yet")
-
-	// Create a user that is a member of the group
-	// This mirrors signing up via an invite link that adds the user to a group
-	email := "member@example.com"
-	_, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{
-		Username:     "member",
-		Email:        &email,
-		FirstName:    "Group",
-		LastName:     "Member",
-		UserGroupIds: []string{group.ID},
-	}, auditlogs.Origin{})
+	defaultGroups, err := json.Marshal([]string{defaultGroup.ID})
 	require.NoError(t, err)
+	config := &appconfig.AppConfigModel{RequireUserEmail: "false", SignupDefaultUserGroupIDs: appconfig.AppConfigValue(defaultGroups)}
 
-	// The group's UpdatedAt must now be set
-	updated := getTestGroup(t, userService.db, group.ID)
-	require.NotNil(t, updated.UpdatedAt, "creating a group member must bump the group's UpdatedAt")
-	require.False(t, updated.UpdatedAt.ToTime().Before(updated.CreatedAt.ToTime()), "group UpdatedAt must not predate its CreatedAt after a membership change")
-	require.Len(t, updated.Users, 1, "the user should be a member of the group")
-}
-
-func TestCreateUserBumpsDefaultGroupUpdatedAt(t *testing.T) {
-	config := &appconfig.AppConfigModel{RequireUserEmail: "false"}
-	userService := newTestUserService(t)
-
-	group := createTestGroup(t, userService.db, "default", "Default")
-	require.Nil(t, group.UpdatedAt)
-
-	// Configure the group as a default signup group
-	defaultGroups, err := json.Marshal([]string{group.ID})
-	require.NoError(t, err)
-	config.SignupDefaultUserGroupIDs = appconfig.AppConfigValue(defaultGroups)
-
-	// Create a user without explicit group IDs, so the default groups apply
-	email := "default@example.com"
-	_, err = userService.CreateUser(t.Context(), config, dto.UserCreateDto{
-		Username:  "defaultmember",
-		Email:     &email,
-		FirstName: "Default",
-		LastName:  "Member",
-	}, auditlogs.Origin{})
-	require.NoError(t, err)
-
-	updated := getTestGroup(t, userService.db, group.ID)
-	require.NotNil(t, updated.UpdatedAt, "adding a default group member must bump the group's UpdatedAt")
-	require.Len(t, updated.Users, 1)
-}
-
-func TestUpdateUserGroupsBumpsRemovedGroupUpdatedAt(t *testing.T) {
-	config := &appconfig.AppConfigModel{RequireUserEmail: "false"}
-	userService := newTestUserService(t)
-
-	oldGroup := createTestGroup(t, userService.db, "old", "Old")
-	newGroup := createTestGroup(t, userService.db, "new", "New")
-
-	user, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{
-		Username:     "mover",
-		FirstName:    "Group",
-		LastName:     "Mover",
-		UserGroupIds: []string{oldGroup.ID},
-	}, auditlogs.Origin{})
-	require.NoError(t, err)
-
-	// Backdate both groups so a bump is visible regardless of the timestamp precision
-	past := time.Now().Add(-time.Hour)
-	require.NoError(t, userService.db.Model(&model.UserGroup{}).Where("id IN ?", []string{oldGroup.ID, newGroup.ID}).Update("updated_at", datatype.DateTime(past)).Error)
-
-	// Move the user from the old group to the new one, as the user's group selection does
-	_, err = userService.UpdateUserGroups(t.Context(), user.ID, []string{newGroup.ID}, auditlogs.Origin{})
-	require.NoError(t, err)
-
-	for _, groupID := range []string{oldGroup.ID, newGroup.ID} {
-		updated := getTestGroup(t, userService.db, groupID)
-		require.True(t, updated.UpdatedAt.ToTime().After(past), "group %s changed membership, so its UpdatedAt must be bumped", updated.Name)
+	groupIDsOf := func(userID string) []string {
+		var ids []string
+		require.NoError(t, userService.db.Table("user_groups_users").Where("user_id = ?", userID).Pluck("user_group_id", &ids).Error)
+		return ids
 	}
+
+	// A user created without groups joins the default signup groups
+	user, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{Username: "defaulted", FirstName: "Default", LastName: "Member"}, auditlogs.Origin{})
+	require.NoError(t, err)
+	require.Equal(t, []string{defaultGroup.ID}, groupIDsOf(user.ID))
+
+	// Groups given for the user replace the default ones
+	user, err = userService.CreateUser(t.Context(), config, dto.UserCreateDto{Username: "given", FirstName: "Given", LastName: "Member", UserGroupIds: []string{givenGroup.ID}}, auditlogs.Origin{})
+	require.NoError(t, err)
+	require.Equal(t, []string{givenGroup.ID}, groupIDsOf(user.ID))
 }
 
-func TestDeleteUserBumpsGroupUpdatedAt(t *testing.T) {
-	config := &appconfig.AppConfigModel{RequireUserEmail: "false"}
-	userService := newTestUserService(t)
+func TestUpdateUserGroupsWaitsForAChangeOfTheGroupsMembers(t *testing.T) {
+	testutils.ForEachDatabase(t, func(t *testing.T, db *gorm.DB) {
+		userService := newTestUserServiceOn(t, db)
+		group := createTestGroup(t, db, "group", "Group")
+		user := model.User{Username: "member"}
+		require.NoError(t, db.Create(&user).Error)
+		_, err := userService.UpdateUserGroups(t.Context(), user.ID, []string{group.ID}, auditlogs.Origin{})
+		require.NoError(t, err)
 
-	group := createTestGroup(t, userService.db, "members", "Members")
+		// A change of the group's members holds the lock on the group
+		change := db.Begin()
+		defer change.Rollback()
+		require.NoError(t, change.Clauses(clause.Locking{Strength: clause.LockingStrengthUpdate}).First(&model.UserGroup{}, "id = ?", group.ID).Error)
 
-	user, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{
-		Username:     "leaver",
-		FirstName:    "Group",
-		LastName:     "Leaver",
-		UserGroupIds: []string{group.ID},
-	}, auditlogs.Origin{})
-	require.NoError(t, err)
-
-	// Backdate the group so a bump is visible regardless of the timestamp precision
-	past := time.Now().Add(-time.Hour)
-	require.NoError(t, userService.db.Model(&model.UserGroup{}).Where("id = ?", group.ID).Update("updated_at", datatype.DateTime(past)).Error)
-
-	err = userService.DeleteUser(t.Context(), config, user.ID, false, auditlogs.Origin{})
-	require.NoError(t, err)
-
-	updated := getTestGroup(t, userService.db, group.ID)
-	require.Empty(t, updated.Users)
-	require.True(t, updated.UpdatedAt.ToTime().After(past), "deleting a member must bump the group's UpdatedAt")
+		// Removing the user from the group waits until that change is saved, instead of letting it put the user back afterwards
+		done := make(chan error, 1)
+		go func() {
+			_, err := userService.UpdateUserGroups(t.Context(), user.ID, nil, auditlogs.Origin{})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			t.Fatalf("UpdateUserGroups did not wait for the lock on the group: %v", err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		require.NoError(t, change.Commit().Error)
+		require.NoError(t, <-done)
+	})
 }
 
 type recordingEmailVerificationSender struct {
@@ -264,6 +205,9 @@ func (r *recordingEmailVerificationSender) RequestEmailChange(_ context.Context,
 }
 
 func TestUpdateOwnEmailWithVerification(t *testing.T) {
+	// A user changes their own email in their browser session
+	session := auditlogs.Origin{Principal: authz.Principal{Kind: authz.KindSession}}
+
 	// setup creates a user with the given verification state and an update that changes only their email
 	setup := func(t *testing.T, mode string, emailVerified bool) (*Service, *recordingEmailVerificationSender, *appconfig.AppConfigModel, model.User, dto.UserCreateDto) {
 		t.Helper()
@@ -295,7 +239,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 	t.Run("a verified email stays in effect until the new address is confirmed", func(t *testing.T) {
 		userService, sender, config, user, update := setup(t, appconfig.EmailVerificationRequired, true)
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 
 		require.Equal(t, "old@example.com", *updated.Email)
@@ -310,7 +254,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 		_, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{Username: "other", Email: new("new@example.com"), FirstName: "Other"}, auditlogs.Origin{})
 		require.NoError(t, err)
 
-		_, err = userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		_, err = userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.True(t, apperror.IsCode(err, apperror.CodeAlreadyInUse))
 		require.Empty(t, sender.requested)
 	})
@@ -318,7 +262,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 	t.Run("an unverified email is replaced right away and the new one has to be verified", func(t *testing.T) {
 		userService, sender, config, user, update := setup(t, appconfig.EmailVerificationRequired, false)
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 
 		require.Equal(t, "new@example.com", *updated.Email)
@@ -332,7 +276,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 		userService, _, config, user, update := setup(t, appconfig.EmailVerificationRequired, true)
 		update.FirstName = "Renamed"
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 
 		require.Equal(t, "Renamed", updated.FirstName)
@@ -344,7 +288,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 		sender.allowErr = apperror.TooManyRequests()
 		update.FirstName = "Renamed"
 
-		_, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		_, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.True(t, apperror.IsCode(err, apperror.CodeRateLimited))
 		require.Empty(t, sender.requested)
 
@@ -363,7 +307,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 			return userService.db.WithContext(ctx).Exec("CREATE TABLE IF NOT EXISTS limiter_probe (id INTEGER)").Error
 		}
 
-		_, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		_, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 		require.Equal(t, []string{"new@example.com"}, sender.requested)
 	})
@@ -373,7 +317,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 		sender.requestErr = errors.New("smtp unavailable")
 		update.FirstName = "Renamed"
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.True(t, apperror.IsCode(err, apperror.CodeEmailChangeNotStarted))
 		require.Equal(t, "Renamed", updated.FirstName)
 
@@ -387,7 +331,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 		userService, sender, config, user, update := setup(t, appconfig.EmailVerificationRequired, true)
 		config.AllowOwnAccountEdit = "false"
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 
 		require.Equal(t, "old@example.com", *updated.Email)
@@ -410,7 +354,7 @@ func TestUpdateOwnEmailWithVerification(t *testing.T) {
 	t.Run("the email is replaced right away when verification is optional", func(t *testing.T) {
 		userService, sender, config, user, update := setup(t, appconfig.EmailVerificationOptional, true)
 
-		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, auditlogs.Origin{})
+		updated, err := userService.UpdateUser(t.Context(), config, user.ID, dto.Replace(update), true, false, session)
 		require.NoError(t, err)
 
 		require.Equal(t, "new@example.com", *updated.Email)
@@ -572,8 +516,8 @@ func TestAccessChangesAreRecorded(t *testing.T) {
 
 	assert.Len(t, auditLog.events[auditlogs.EventAdminGranted], 1)
 	assert.Len(t, auditLog.events[auditlogs.EventAccountDisabled], 1)
-	assert.Equal(t, []auditlogs.Data{{"groupName": "New"}}, auditLog.events[auditlogs.EventGroupMemberAdded])
-	assert.Equal(t, []auditlogs.Data{{"groupName": "Old"}}, auditLog.events[auditlogs.EventGroupMemberRemoved])
+	assert.Equal(t, []auditlogs.Data{{"groupID": newGroup.ID, "groupName": "New"}}, auditLog.events[auditlogs.EventGroupMemberAdded])
+	assert.Equal(t, []auditlogs.Data{{"groupID": oldGroup.ID, "groupName": "Old"}}, auditLog.events[auditlogs.EventGroupMemberRemoved])
 	assert.Len(t, auditLog.events[auditlogs.EventAccountDeleted], 1)
 }
 
@@ -611,6 +555,11 @@ func TestManagingAdminsRequiresAdminAccess(t *testing.T) {
 	_, err = userService.UpdateUser(t.Context(), config, member.ID, dto.Replace(dto.UserCreateDto{Username: "renamed-member"}), false, false, usersWrite)
 	require.NoError(t, err)
 
+	// A key or token that may edit the profile of a regular user can't move their email either
+	memberKey := auditlogs.Origin{Principal: authz.Principal{Kind: authz.KindAPIKey, UserID: member.ID, Scopes: authz.NewScopeSet(authz.AccountWrite)}}
+	_, err = userService.UpdateUser(t.Context(), config, member.ID, dto.Replace(dto.UserCreateDto{Username: "renamed-member", Email: new("attacker@example.com")}), true, false, memberKey)
+	require.True(t, apperror.IsCode(err, apperror.CodeAPIKeyAuthNotAllowed), err)
+
 	// A browser session with admin access also has to be in sudo mode, but only to act on an admin
 	session := authz.Principal{Kind: authz.KindSession, Scopes: authz.NewScopeSet(authz.UsersWrite, authz.AdminAccessWrite)}
 	err = userService.requireAdminAccessFor(t.Context(), session, admin.ID)
@@ -618,4 +567,43 @@ func TestManagingAdminsRequiresAdminAccess(t *testing.T) {
 	require.NoError(t, userService.requireAdminAccessFor(t.Context(), session, member.ID))
 	session.SudoUntil = time.Now().Add(time.Minute)
 	require.NoError(t, userService.requireAdminAccessFor(t.Context(), session, admin.ID))
+}
+
+func TestGroupMembershipSavesWriteOnlyReferences(t *testing.T) {
+	userService := newTestUserService(t)
+	config := &appconfig.AppConfigModel{}
+	group := model.UserGroup{Name: "family", FriendlyName: "Family"}
+	require.NoError(t, userService.db.Create(&group).Error)
+
+	writes := testutils.RecordWrites(t, userService.db)
+	user, err := userService.CreateUser(t.Context(), config, dto.UserCreateDto{Username: "member", UserGroupIds: []string{group.ID}}, auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.NotContains(t, *writes, "create user_groups")
+
+	*writes = nil
+	_, err = userService.UpdateUserGroups(t.Context(), user.ID, nil, auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.NotContains(t, *writes, "create user_groups")
+	assert.NotContains(t, *writes, "update users")
+}
+
+// A new user starts with the default preferences, and each PATCH merges onto what earlier ones saved
+func TestUpdatePreferencesMergesOntoTheDefaults(t *testing.T) {
+	userService := newTestUserService(t)
+	user, err := userService.CreateUser(t.Context(), appconfig.NewTestConfig(nil), dto.UserCreateDto{Username: "user", FirstName: "User", Email: new("user@example.com")}, auditlogs.Origin{})
+	require.NoError(t, err)
+
+	_, err = userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"emailLoginCodes": false, "pinnedApps": []string{"app-2", "app-1"}}))
+	require.NoError(t, err)
+	updated, err := userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"signInNotifications": model.SignInNotificationsAlways}))
+	require.NoError(t, err)
+
+	want := model.UserPreference{UserID: user.ID, SignInNotifications: model.SignInNotificationsAlways, APIKeyExpiryEmails: true, PinnedApps: datatype.StringList{"app-2", "app-1"}}
+	require.Equal(t, want, updated)
+	stored, err := userService.GetPreferences(t.Context(), user.ID)
+	require.NoError(t, err)
+	require.Equal(t, want, stored)
+
+	_, err = userService.UpdatePreferences(t.Context(), user.ID, dto.MergePatch[dto.UserPreferencesDto](map[string]any{"signInNotifications": "ipAndUserAgent"}))
+	require.Error(t, err)
 }

@@ -107,7 +107,7 @@ func (s *deviceService) acceptDeviceCode(ctx context.Context, userCode, userID, 
 		return err
 	}
 	if !IsUserGroupAllowedToAuthorize(claimsSource.user, client.OidcClient) {
-		return fosite.ErrAccessDenied.WithHint("You are not allowed to access this service.")
+		return apperror.OidcAccessDenied()
 	}
 
 	// Narrow the request to the scopes the user approved before resolving the grant, so deselected scopes are neither consented to nor granted
@@ -257,7 +257,13 @@ func (s *deviceService) getDeviceCodeInfo(ctx context.Context, userCode, userID 
 		scopeInfo = []dto.ScopeInfoDto{}
 	}
 
+	api, err := s.authorizationService.requestedAPI(ctx, resource)
+	if err != nil {
+		return nil, err
+	}
+
 	return &dto.DeviceCodeInfoDto{
+		API: api,
 		Client: dto.OidcClientMetaDataDto{
 			ID:                       client.ID,
 			Name:                     client.Name,

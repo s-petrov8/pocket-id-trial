@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
@@ -19,7 +20,7 @@ import (
 )
 
 func TestServiceProviderOperationsReturnSpecificNotFoundErrors(t *testing.T) {
-	service := newService(testutils.NewDatabaseForTest(t), nil)
+	service := newService(testutils.NewDatabaseForTest(t), nil, nil, appconfig.StaticResolver{})
 
 	_, err := service.CreateServiceProvider(t.Context(), &ScimServiceProviderCreateDTO{
 		Endpoint:     "https://scim.example.com",
@@ -36,7 +37,7 @@ func TestServiceProviderOperationsReturnSpecificNotFoundErrors(t *testing.T) {
 
 func TestServiceProviderCreateAndUpdate(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
-	service := newService(db, nil)
+	service := newService(db, nil, nil, appconfig.StaticResolver{})
 
 	// Create two clients so provider creation and reassignment both satisfy the foreign key
 	require.NoError(t, db.Create(&[]model.OidcClient{
@@ -73,9 +74,62 @@ func TestServiceProviderCreateAndUpdate(t *testing.T) {
 	require.Equal(t, provider.ID, snapshot.provider.ID)
 }
 
+func TestDisabledServiceProviderIsNotSynced(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	service := newService(db, nil, nil, appconfig.StaticResolver{})
+	require.NoError(t, db.Create(&[]model.OidcClient{
+		{Base: model.Base{ID: "client-1"}, Name: "Client 1"},
+		{Base: model.Base{ID: "client-2"}, Name: "Client 2"},
+	}).Error)
+
+	enabled, err := service.CreateServiceProvider(t.Context(), &ScimServiceProviderCreateDTO{Endpoint: "https://one.example.com", OidcClientID: "client-1"})
+	require.NoError(t, err)
+	disabled, err := service.CreateServiceProvider(t.Context(), &ScimServiceProviderCreateDTO{Endpoint: "https://two.example.com", OidcClientID: "client-2"})
+	require.NoError(t, err)
+
+	// Disabling keeps the endpoint, so the provider can be enabled again without entering it anew
+	disabled, err = service.UpdateServiceProvider(t.Context(), disabled.ID, dto.MergePatch[ScimServiceProviderCreateDTO](map[string]any{"disabled": true}))
+	require.NoError(t, err)
+	require.True(t, disabled.Disabled)
+	require.Equal(t, "https://two.example.com", disabled.Endpoint)
+
+	// Scheduled synchronizations only reach the enabled provider
+	providers, err := service.ListEnabledServiceProviders(t.Context())
+	require.NoError(t, err)
+	require.Len(t, providers, 1)
+	require.Equal(t, enabled.ID, providers[0].ID)
+}
+
+func TestLoadSyncSnapshotWithMoreUsersThanSQLVariables(t *testing.T) {
+	// One more user than SQLite allows variables in a statement
+	const userCount = 32767
+
+	db := testutils.NewDatabaseForTest(t)
+	service := newService(db, nil, nil, appconfig.StaticResolver{})
+	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: "client"}, Name: "Client"}).Error)
+	provider := ServiceProvider{Endpoint: "https://scim.example.com/v2", OidcClientID: "client"}
+	require.NoError(t, db.Create(&provider).Error)
+	group := model.UserGroup{Name: "everyone", FriendlyName: "Everyone"}
+	require.NoError(t, db.Create(&group).Error)
+
+	users := make([]model.User, userCount)
+	memberships := make([]map[string]any, userCount)
+	for i := range users {
+		users[i] = model.User{Base: model.Base{ID: fmt.Sprintf("user-%d", i)}, Username: fmt.Sprintf("user-%d", i)}
+		memberships[i] = map[string]any{"user_group_id": group.ID, "user_id": users[i].ID}
+	}
+	require.NoError(t, db.CreateInBatches(&users, 1000).Error)
+	require.NoError(t, db.Table("user_groups_users").CreateInBatches(memberships, 1000).Error)
+
+	snapshot, err := service.loadSyncSnapshot(t.Context(), provider.ID)
+	require.NoError(t, err)
+	require.Len(t, snapshot.users, userCount)
+	require.Len(t, snapshot.groupMembers[group.ID], userCount)
+}
+
 func TestUpdateServiceProviderToken(t *testing.T) {
 	db := testutils.NewDatabaseForTest(t)
-	service := newService(db, nil)
+	service := newService(db, nil, nil, appconfig.StaticResolver{})
 	require.NoError(t, db.Create(&model.OidcClient{Base: model.Base{ID: "client"}, Name: "Client"}).Error)
 
 	provider, err := service.CreateServiceProvider(t.Context(), &ScimServiceProviderCreateDTO{

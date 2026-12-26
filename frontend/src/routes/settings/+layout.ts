@@ -1,38 +1,39 @@
 import FeatureService from '#lib/services/feature-service.ts';
-import StorageService from '#lib/services/storage-service.ts';
 import VersionService from '#lib/services/version-service.ts';
+import WarningService from '#lib/services/warning-service.ts';
 import WebAuthnService from '#lib/services/webauthn-service.ts';
 import type { AppVersionInformation } from '#lib/types/application-configuration.type.ts';
 import { redirect } from '@sveltejs/kit';
 import type { LayoutLoad } from './$types';
 
-export const load: LayoutLoad = async ({ url, depends }) => {
+export const load: LayoutLoad = async ({ url, depends, parent }) => {
 	depends('app:features');
 
 	const versionService = new VersionService();
-	const storageService = new StorageService();
 	const webauthnService = new WebAuthnService();
 
-	const currentVersion = versionService.getCurrentVersion();
+	const { user } = await parent();
 
-	const [newestVersion, sqliteStorageWarning, passkeys, features] = await Promise.all([
-		versionService.getNewestVersion().catch(() => null),
-		storageService.getSqliteStorageWarning().catch(() => false),
+	const [currentVersion, newestVersion, warnings, passkeys, features] = await Promise.all([
+		versionService.getCurrentVersion(),
+		// Only admins see updates and may read the warnings, and a failed check shows none
+		user?.isAdmin ? versionService.getNewestVersion().catch(() => null) : null,
+		user?.isAdmin ? new WarningService().list().catch(() => []) : [],
 		webauthnService.listCredentials(),
 		new FeatureService().list()
 	]);
 
 	// If newestVersion is empty, it means the check is disabled or failed.
 	// In this case, we assume the version is up to date.
-	// Next builds (e.g. "v2.19.1-next") are built ahead of the latest release, so they never need an update.
+	// Only release builds (e.g. "2.19.1") can need an update, since next builds (e.g. "v2.19.1-next") are built ahead of the latest release and other builds carry their commit.
 	const isUpToDate =
 		newestVersion === null ||
 		newestVersion === '' ||
 		newestVersion === currentVersion ||
-		currentVersion.endsWith('-next');
+		!/^\d+\.\d+\.\d+$/.test(currentVersion);
 
 	const versionInformation: AppVersionInformation = {
-		currentVersion: versionService.getCurrentVersion(),
+		currentVersion,
 		newestVersion,
 		isUpToDate
 	};
@@ -46,7 +47,7 @@ export const load: LayoutLoad = async ({ url, depends }) => {
 
 	return {
 		versionInformation,
-		sqliteStorageWarning,
+		warnings,
 		passkeys,
 		features
 	};

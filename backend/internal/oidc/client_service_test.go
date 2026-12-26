@@ -723,6 +723,37 @@ func TestClientService_UpdateClient_tokenLifetimes(t *testing.T) {
 	assert.Equal(t, model.DefaultRefreshTokenDurationMinutes, fetched.RefreshTokenDurationMinutes)
 }
 
+func TestClientService_UpdateClient_deviceCodeEnabled(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	s := &clientService{db: db, auditLog: &fakeAuditLogger{}}
+
+	// A client created without the setting may use the device authorization grant
+	created, _, err := s.CreateClient(t.Context(), dto.OidcClientCreateDto{OidcClientUpdateDto: dto.OidcClientUpdateDto{
+		Name:         "Test Client",
+		CallbackURLs: []string{"https://example.com/callback"},
+	}}, auditlogs.Origin{}, false)
+	require.NoError(t, err)
+	assert.Contains(t, Client{OidcClient: created}.GetGrantTypes(), string(fosite.GrantTypeDeviceCode))
+
+	// Turning it off removes the grant
+	updated, err := s.UpdateClient(t.Context(), created.ID, dto.MergePatch[dto.OidcClientUpdateDto](map[string]any{"deviceCodeEnabled": false}), auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.NotContains(t, Client{OidcClient: updated}.GetGrantTypes(), string(fosite.GrantTypeDeviceCode))
+
+	// Updates that leave the setting out keep it off
+	_, err = s.UpdateClient(t.Context(), created.ID, dto.MergePatch[dto.OidcClientUpdateDto](map[string]any{"notes": "changed"}), auditlogs.Origin{})
+	require.NoError(t, err)
+	updated, err = s.UpdateClient(t.Context(), created.ID, dto.Replace(dto.OidcClientUpdateDto{
+		Name:         "Test Client",
+		CallbackURLs: []string{"https://example.com/callback"},
+	}), auditlogs.Origin{})
+	require.NoError(t, err)
+
+	var clientDto dto.OidcClientDto
+	require.NoError(t, dto.MapStruct(updated, &clientDto))
+	assert.False(t, clientDto.DeviceCodeEnabled)
+}
+
 // Every PATCH merges onto the client it locked, so concurrent PATCHes of different fields keep each other's changes
 func TestClientService_UpdateClient_concurrentPatches(t *testing.T) {
 	forEachTestDatabase(t, func(t *testing.T, db *gorm.DB) {
@@ -894,6 +925,27 @@ func TestClientService_CreateClientSecret_preservesFederatedIdentities(t *testin
 	require.Len(t, fetched.Credentials.Secrets, 1)
 	require.Len(t, fetched.Credentials.FederatedIdentities, 1)
 	assert.Equal(t, "https://other.example.com", fetched.Credentials.FederatedIdentities[0].Issuer)
+}
+
+// A metadata document can give a client a name or redirect URI that the update rules refuse, and the admin must still be able to change the settings they own
+func TestClientService_UpdateClient_CIMDWithValuesTheRulesRefuse(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	s := &clientService{db: db, auditLog: &fakeAuditLogger{}}
+
+	client := model.OidcClient{
+		Name:         strings.Repeat("n", 51),
+		CallbackURLs: datatype.StringList{"myapp:callback"},
+		IsPublic:     true,
+		ClientType:   model.OidcClientTypeCIMD,
+	}
+	require.NoError(t, db.Create(&client).Error)
+	require.NoError(t, claimmappingpolicy.Bootstrap(t.Context(), db))
+
+	updated, err := s.UpdateClient(t.Context(), client.ID, dto.MergePatch[dto.OidcClientUpdateDto](map[string]any{"disabled": true}), auditlogs.Origin{})
+	require.NoError(t, err)
+	require.True(t, updated.Disabled)
+	require.Equal(t, client.Name, updated.Name)
+	require.Equal(t, client.CallbackURLs, updated.CallbackURLs)
 }
 
 func TestClientService_UpdateClient_CIMDPreservesMetadataFields(t *testing.T) {
@@ -1358,4 +1410,27 @@ func TestClientService_UpdateClient_refusesEmptyPublicKeyList(t *testing.T) {
 	var fetched model.OidcClient
 	require.NoError(t, db.First(&fetched, "id = ?", client.ID).Error)
 	require.Len(t, fetched.Credentials.FederatedIdentities[0].PublicKeys, 1)
+}
+
+func TestClientService_SavesWriteOnlyReferences(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	s := &clientService{db: db, auditLog: &fakeAuditLogger{}}
+	require.NoError(t, claimmappingpolicy.Bootstrap(t.Context(), db))
+	creator := model.User{Username: "creator"}
+	require.NoError(t, db.Create(&creator).Error)
+	group := model.UserGroup{Name: "family", FriendlyName: "Family"}
+	require.NoError(t, db.Create(&group).Error)
+	client := model.OidcClient{Name: "Photos", CallbackURLs: datatype.StringList{"https://photos.example.com/callback"}, CreatedByID: &creator.ID}
+	require.NoError(t, db.Create(&client).Error)
+
+	writes := testutils.RecordWrites(t, db)
+	_, err := s.UpdateAllowedUserGroups(t.Context(), client.ID, dto.OidcUpdateAllowedUserGroupsDto{UserGroupIDs: []string{group.ID}}, auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"create oidc_clients_allowed_user_groups"}, *writes)
+
+	// The client is loaded with its creator and allowed groups, which a save of its own fields leaves alone
+	*writes = nil
+	_, err = s.UpdateClient(t.Context(), client.ID, dto.MergePatch[dto.OidcClientUpdateDto](map[string]any{"name": "Pictures"}), auditlogs.Origin{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"update oidc_clients"}, *writes)
 }

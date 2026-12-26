@@ -4,7 +4,11 @@ import { m } from '#lib/paraglide/messages.js';
 import { getLocale } from '#lib/paraglide/runtime.js';
 import appConfigStore from '#lib/stores/application-configuration-store.ts';
 import userStore from '#lib/stores/user-store.ts';
-import { getAxiosErrorMessage, getAxiosErrorRequestId } from '#lib/utils/error-util.ts';
+import {
+	getAxiosErrorCode,
+	getAxiosErrorMessage,
+	getAxiosErrorRequestId
+} from '#lib/utils/error-util.ts';
 import { setLocaleForLibraries } from '#lib/utils/locale.util.ts';
 import { getAuthRedirectPath } from '#lib/utils/redirection-util.ts';
 import { setTracingEnabled } from '#lib/utils/tracing-util.ts';
@@ -14,10 +18,19 @@ import type { LayoutLoad } from './$types';
 export const ssr = false;
 
 export const load: LayoutLoad = async ({ url }) => {
+	// SvelteKit hides the hash from load functions, but on a full page load, such as a link from an email, the browser still shows the address being loaded
+	// Signing in keeps the hash this way, so a link to a tab like #preferences opens that tab afterwards
+	const hash =
+		location.pathname + location.search === url.pathname + url.search ? location.hash : '';
+
 	const userService = new UserService();
 	const appConfigService = new AppConfigService();
 
-	const userPromise = userService.getCurrent().catch(() => null);
+	const userPromise = userService.getCurrent().catch((e) => {
+		// A session can also end without signing out, such as after being idle or when the browser closes
+		if (getAxiosErrorCode(e) === 'not_signed_in') userStore.clearUser();
+		return null;
+	});
 
 	const appConfigPromise = appConfigService.list().catch((e) => {
 		const fallbackMessage = e instanceof Error ? e.message : m.an_unknown_error_occurred();
@@ -32,7 +45,7 @@ export const load: LayoutLoad = async ({ url }) => {
 
 	const [user, appConfig] = await Promise.all([userPromise, appConfigPromise]);
 
-	const redirectPath = getAuthRedirectPath(url, user, appConfig);
+	const redirectPath = getAuthRedirectPath(url, hash, user, appConfig);
 	if (redirectPath) {
 		redirect(302, redirectPath);
 	}

@@ -14,6 +14,7 @@
 	import type { ListRequestOptions, Paginated, SortRequest } from '#lib/types/list-request.type.ts';
 	import { cn } from '@pocket-id/ui/utils';
 	import { createRangeSelect } from '#lib/utils/range-select-util.ts';
+	import { latestRequest } from '#lib/utils/latest-request-util.ts';
 	import { cssMs } from '#lib/utils/style.ts';
 	import ArrowDownIcon from '~icons/solar/arrow-down-linear';
 	import ArrowUpIcon from '~icons/solar/arrow-up-linear';
@@ -45,7 +46,10 @@
 		// Whether a filter the page applies itself, outside the table's own facets, narrows the list
 		filtered?: boolean;
 		onClearQuery?: () => void;
-		fetchCallback: (requestOptions: ListRequestOptions) => Promise<Paginated<T>>;
+		fetchCallback: (
+			requestOptions: ListRequestOptions,
+			signal: AbortSignal
+		) => Promise<Paginated<T>>;
 		defaultSort?: SortRequest;
 		columns: AdvancedTableColumn<T>[];
 		onRowClick?: (item: T) => void;
@@ -245,7 +249,7 @@
 			index === 0
 				? 'max-sm:w-full max-sm:max-w-0 sm:w-[calc(var(--table-id-max)+2rem)]'
 				: 'max-sm:hidden',
-			index === 0 && !hasStickyColumn && 'max-sm:rounded-r-sm',
+			index === 0 && !hasStickyColumn && 'max-sm:rounded-e-sm',
 			column.hideBelow === 900 && '@max-[900px]:hidden',
 			column.hideBelow === 760 && '@max-[760px]:hidden',
 			column.hideBelow === 520 && '@max-[520px]:hidden'
@@ -274,9 +278,9 @@
 	// The fade inherits the cell's fill and hover shadow so it blends into the row in every state
 	const stickyCellClass = $derived(
 		cn(
-			'sticky right-0 z-(--z-sticky) w-px pr-2 pl-2 text-right',
+			'sticky end-0 z-(--z-sticky) w-px pe-2 ps-2 text-end',
 			stickyOverlaps &&
-				'before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-8 before:[mask-image:linear-gradient(to_right,transparent,black)] before:[background:inherit] before:[box-shadow:inherit] before:[transition:inherit]'
+				'before:pointer-events-none before:absolute before:inset-y-0 before:end-full before:w-8 before:[mask-image:linear-gradient(to_right,transparent,black)] rtl:before:[mask-image:linear-gradient(to_left,transparent,black)] before:[background:inherit] before:[box-shadow:inherit] before:[transition:inherit]'
 		)
 	);
 
@@ -297,15 +301,22 @@
 		await refresh();
 	}
 
-	export async function refresh() {
+	const latestRefresh = latestRequest();
+
+	export function refresh() {
 		isRefreshing = true;
-		try {
-			items = await fetchCallback(requestOptions);
-		} finally {
-			isRefreshing = false;
-		}
-		await changePageState(items.pagination.currentPage);
-		updateListLength(items.pagination.totalItems);
+		return latestRefresh(async (signal) => {
+			try {
+				items = await fetchCallback(requestOptions, signal);
+			} finally {
+				if (!signal.aborted) isRefreshing = false;
+			}
+
+			// A newer refresh can start while the URL updates, and then its own result decides the list length
+			await changePageState(items.pagination.currentPage);
+			if (signal.aborted) return;
+			updateListLength(items.pagination.totalItems);
+		});
 	}
 
 	export function isColumnVisible(column: string) {

@@ -1,10 +1,12 @@
 package outbound
 
 import (
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/pocket-id/fosite"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
@@ -13,6 +15,9 @@ import (
 )
 
 const envVarPrefix = "OUTBOUND_ALLOWED_HOSTS_"
+
+// requestTimeout bounds a request including its response body, so a server that stops answering cannot hold up its caller forever
+const requestTimeout = 30 * time.Second
 
 // Purpose identifies a feature that sends requests to URLs that admins or third parties control
 type Purpose string
@@ -62,6 +67,8 @@ func (p Purpose) allowlist(config *common.EnvConfigSchema) string {
 type Clients struct {
 	transports map[Purpose]http.RoundTripper
 	clients    map[Purpose]*http.Client
+
+	scimSkipCertVerify *http.Client
 }
 
 // New builds the guarded clients from the OUTBOUND_ALLOWED_HOSTS_* environment variables
@@ -98,7 +105,14 @@ func New(config *common.EnvConfigSchema) (*Clients, error) {
 
 		transport := NewTransport(base, purpose, policy)
 		c.transports[purpose] = transport
-		c.clients[purpose] = &http.Client{Transport: otelhttp.NewTransport(transport)}
+		c.clients[purpose] = &http.Client{Transport: otelhttp.NewTransport(transport), Timeout: requestTimeout}
+
+		// SCIM providers with a self-signed certificate get a second client under the same allowlist that accepts any certificate
+		if purpose == PurposeSCIM {
+			insecure := http.DefaultTransport.(*http.Transport).Clone()      //nolint:forcetypeassert // The default transport is always an *http.Transport
+			insecure.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // Admins opt into this per SCIM provider
+			c.scimSkipCertVerify = &http.Client{Transport: otelhttp.NewTransport(NewTransport(insecure, purpose, policy)), Timeout: requestTimeout}
+		}
 	}
 
 	return c, nil
@@ -107,6 +121,11 @@ func New(config *common.EnvConfigSchema) (*Clients, error) {
 // Client returns the guarded HTTP client for the purpose, instrumented with OpenTelemetry
 func (c *Clients) Client(purpose Purpose) *http.Client {
 	return c.clients[purpose]
+}
+
+// SCIMSkipCertVerifyClient returns the guarded SCIM client that doesn't verify TLS certificates
+func (c *Clients) SCIMSkipCertVerifyClient() *http.Client {
+	return c.scimSkipCertVerify
 }
 
 // Transport returns the guarded transport for the purpose without instrumentation, for callers that add their own

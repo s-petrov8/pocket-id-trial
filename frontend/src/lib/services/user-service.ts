@@ -9,6 +9,7 @@ import type {
 	EmailChange,
 	User,
 	UserCreate,
+	UserPreferences,
 	UserSignUp
 } from '#lib/types/user.type.ts';
 import { cachedProfilePicture } from '#lib/utils/cached-asset-util.ts';
@@ -17,8 +18,8 @@ import APIService from './api-service';
 import { pathSegment } from '#lib/utils/path-segment-util.ts';
 
 export default class UserService extends APIService {
-	list = async (options?: ListRequestOptions) => {
-		const res = await this.api.get('/admin/users', { params: options });
+	list = async (options?: ListRequestOptions, signal?: AbortSignal) => {
+		const res = await this.api.get('/admin/users', { params: options, signal });
 		return res.data as Paginated<User>;
 	};
 
@@ -55,6 +56,16 @@ export default class UserService extends APIService {
 	updateCurrent = async (user: Partial<AccountUpdate>) => {
 		const res = await this.api.patch('/users/me', user);
 		return res.data as User;
+	};
+
+	getCurrentPreferences = async () => {
+		const res = await this.api.get('/users/me/preferences');
+		return res.data as UserPreferences;
+	};
+
+	updateCurrentPreferences = async (preferences: Partial<UserPreferences>) => {
+		const res = await this.api.patch('/users/me/preferences', preferences);
+		return res.data as UserPreferences;
 	};
 
 	remove = async (id: string) => {

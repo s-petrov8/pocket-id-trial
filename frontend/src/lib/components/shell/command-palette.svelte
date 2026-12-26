@@ -131,14 +131,14 @@
 			category('general', m.general()),
 			category('features', m.config_tab_features()),
 			category('signup', m.config_tab_signup()),
-			category('passkeys', m.passkeys()),
+			category('signin', m.config_tab_signin()),
 			category('email', m.email()),
 			...(ldap ? [category('ldap', m.ldap())] : []),
 			category('oidc', m.oidc()),
 			category('appearance', m.appearance()),
 			setting(m.application_name(), 'general', m.general()),
-			setting(m.session_duration(), 'general', m.general()),
-			setting(m.user_verification(), 'passkeys', m.passkeys()),
+			setting(m.user_verification(), 'signin', m.config_tab_signin()),
+			setting(m.session_duration(), 'signin', m.config_tab_signin()),
 			setting(m.email_verification(), 'email', m.email()),
 			...(ldap ? [setting(m.config_server_url(), 'ldap', m.ldap())] : []),
 			// A feature that is off is found on Features, where it can be turned on
@@ -418,7 +418,7 @@
 										]}>{item.context}</span
 									>
 								{/if}
-								{#if item.external}<ArrowUpRight class="ml-auto size-3" />{/if}
+								{#if item.external}<ArrowUpRight class="ms-auto size-3 rtl:-scale-x-100" />{/if}
 							</Command.Item>
 						{/each}
 					</Command.Group>

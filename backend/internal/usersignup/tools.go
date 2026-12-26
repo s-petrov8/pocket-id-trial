@@ -2,6 +2,7 @@ package usersignup
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
@@ -17,7 +18,7 @@ import (
 func (m *Module) RegisterTools(t *mcp.Tools) {
 	mcp.AddTool(t, mcp.Tool{
 		Name:        "create_signup_link",
-		Description: "Create a link that lets people create their own account, even when open sign-up is disabled. Users who sign up through it join the given groups.",
+		Description: "Create a link that lets people create their own account, unless sign-up is disabled. Users who sign up through it join the given groups.",
 		Effect:      mcp.Write,
 	}, authz.UsersInvite, m.handler.createSignupLinkTool)
 }
@@ -25,7 +26,7 @@ func (m *Module) RegisterTools(t *mcp.Tools) {
 type createSignupLinkInput struct {
 	ExpiresInMinutes int      `json:"expiresInMinutes,omitempty" jsonschema:"Minutes until the link expires, 60 by default and at most 44640 (31 days)"`
 	UsageLimit       int      `json:"usageLimit,omitempty" jsonschema:"How many accounts the link can create, 1 by default and at most 100"`
-	UserGroupIDs     []string `json:"userGroupIds,omitempty" jsonschema:"IDs of the groups new users join"`
+	UserGroupIDs     []string `json:"userGroupIds,omitempty" jsonschema:"IDs of the groups new users join, the default groups when none are given"`
 }
 
 type signupLinkResult struct {
@@ -48,7 +49,12 @@ func (h *handler) createSignupLinkTool(ctx context.Context, _ mcp.Call, input cr
 		return nil, err
 	}
 
-	signupToken, err := h.service.CreateSignupToken(ctx, createDto.TTL.Duration, createDto.UsageLimit, createDto.UserGroupIDs, "")
+	dbConfig, err := h.appConfig.GetConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error loading app configuration: %w", err)
+	}
+
+	signupToken, err := h.service.CreateSignupToken(ctx, dbConfig, createDto.TTL.Duration, createDto.UsageLimit, createDto.UserGroupIDs, "")
 	if err != nil {
 		return nil, err
 	}

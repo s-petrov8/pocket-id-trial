@@ -15,11 +15,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
+	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
@@ -129,10 +131,10 @@ func TestBeginCeremoniesUseRequestConfig(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			// Loaded metadata keeps the preload from downloading the real blob
+			// Loaded metadata keeps the preload from looking for a blob in the file storage, which the test has none of
 			provider, err := memory.New(memory.WithMetadata(map[uuid.UUID]*metadata.Entry{}))
 			require.NoError(t, err)
-			service.fidoMetadata = &fidoMetadata{provider: provider, refreshAt: time.Now().Add(time.Hour)}
+			service.attestationMetadata = &attestationMetadata{db: db, loaded: provider}
 
 			dbConfig := &appconfig.AppConfigModel{
 				AppName:                         "Configured App",
@@ -400,6 +402,26 @@ func TestConsumeReauthenticationTokenReturnsTokenCreationTime(t *testing.T) {
 	require.Equal(t, storedToken.CreatedAt.UTC(), reauthenticatedAt)
 }
 
+func TestUpdateCredentialDoesNotRestoreRemovedPasskey(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	user := model.User{Username: "owner"}
+	require.NoError(t, db.Create(&user).Error)
+	credential := WebauthnCredential{Name: "Original name", CredentialID: []byte("test-credential"), PublicKey: []byte("test-public-key"), UserID: user.ID}
+	require.NoError(t, db.Create(&credential).Error)
+
+	// Remove the passkey right before the rename writes, like a removal that commits first
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:remove_passkey", func(tx *gorm.DB) {
+		tx.Session(&gorm.Session{NewDB: true}).Exec("DELETE FROM webauthn_credentials")
+	}))
+
+	_, err := (&Service{db: db}).UpdateCredential(t.Context(), user.ID, credential.ID, "New name")
+	require.True(t, apperror.IsCode(err, apperror.CodeNotFound), err)
+
+	var count int64
+	require.NoError(t, db.Model(&WebauthnCredential{}).Count(&count).Error)
+	assert.Zero(t, count)
+}
+
 func TestUpdateCredentialKeepsAAGUID(t *testing.T) {
 	const (
 		userID = "icon-user"
@@ -421,7 +443,7 @@ func TestUpdateCredentialKeepsAAGUID(t *testing.T) {
 	}
 	require.NoError(t, db.Create(&credential).Error)
 
-	service := &Service{db: db}
+	service := &Service{db: db, displayMetadata: &displayMetadata{}}
 
 	updated, err := service.UpdateCredential(t.Context(), userID, credential.ID, "New name")
 	require.NoError(t, err)
@@ -432,6 +454,32 @@ func TestUpdateCredentialKeepsAAGUID(t *testing.T) {
 	require.NoError(t, db.First(&stored, "id = ?", credential.ID).Error)
 	assert.Equal(t, "New name", stored.Name)
 	assert.Equal(t, aaguid, stored.AAGUID)
+}
+
+func TestDescribeFillsTheCredentialDto(t *testing.T) {
+	const withIcon = "00000000-0000-0000-0000-00000000000a"
+	service := &Service{displayMetadata: loadTestBlob(t, testDisplayBlob)}
+
+	credentials := []WebauthnCredential{
+		{Name: "Verified", AAGUID: withIcon, AttestationVerified: true},
+		{Name: "Claimed only", AAGUID: withIcon},
+		{Name: "Unknown authenticator", AAGUID: "ffffffff-ffff-ffff-ffff-ffffffffffff", AttestationVerified: true},
+	}
+	for i := range credentials {
+		service.describe(&credentials[i])
+	}
+
+	var dtos []WebauthnCredentialDto
+	require.NoError(t, dto.MapStructList(credentials, &dtos))
+
+	assert.True(t, dtos[0].HasIcon)
+	assert.Equal(t, "Own icons", dtos[0].VerifiedAuthenticatorName)
+
+	assert.True(t, dtos[1].HasIcon)
+	assert.Empty(t, dtos[1].VerifiedAuthenticatorName, "the AAGUID of an unverified passkey is only a claim")
+
+	assert.False(t, dtos[2].HasIcon)
+	assert.Empty(t, dtos[2].VerifiedAuthenticatorName)
 }
 
 func TestHasOversizedPublicKey(t *testing.T) {
@@ -457,8 +505,12 @@ func TestRequireSudoToEnroll(t *testing.T) {
 	err := requireSudoToEnroll(session, &passkeyUser{User: model.User{IsAdmin: true}, credentials: passkeys})
 	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
 
-	// An admin who has no passkey yet has none to prove, and other users hold no admin access
-	require.NoError(t, requireSudoToEnroll(session, &passkeyUser{User: model.User{IsAdmin: true}}))
+	// Removing every passkey without sudo must not reopen enrolment, or a hijacked session could swap in its own passkey and start sudo with it
+	passkeySignIn := authz.Principal{Kind: authz.KindSession, AuthenticationMethod: authenticationMethodPhishingResistant, AuthenticationTime: time.Now()}
+	err = requireSudoToEnroll(passkeySignIn, &passkeyUser{User: model.User{IsAdmin: true}})
+	require.True(t, apperror.IsCode(err, apperror.CodeSudoRequired), err)
+
+	// Other users hold no admin access
 	require.NoError(t, requireSudoToEnroll(session, &passkeyUser{credentials: passkeys}))
 
 	// A login code lets an admin replace lost passkeys, but only right after signing in with it

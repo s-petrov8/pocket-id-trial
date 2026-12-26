@@ -60,6 +60,7 @@ export type OidcClient = OidcClientMetaData & {
 	requiresReauthentication: boolean;
 	requiresPushedAuthorizationRequests: boolean;
 	skipConsent: boolean;
+	deviceCodeEnabled: boolean;
 	credentials?: OidcClientCredentials;
 	launchURL?: string;
 	isGroupRestricted: boolean;
@@ -126,6 +127,7 @@ export type EndSessionParams = {
 export type OidcDeviceCodeInfo = {
 	scope: string[];
 	scopeInfo: InteractionScopeInfo[];
+	api?: RequestedApi;
 	reauthenticationRequired: boolean;
 	client: OidcClientMetaData;
 };
@@ -146,7 +148,14 @@ export type InteractionScopeInfo = {
 	key: string;
 	name: string;
 	description?: string;
+	icon?: string;
 	builtIn: boolean;
+};
+
+// The API a client asks access to
+export type RequestedApi = {
+	name: string;
+	audience: string;
 };
 
 export type InteractionClient = Pick<
@@ -158,6 +167,7 @@ export type InteractionSession = {
 	id: string;
 	scopes: string[];
 	scopeInfo: InteractionScopeInfo[];
+	api?: RequestedApi;
 	client: InteractionClient;
 	currentStep?: InteractionStep;
 	requiredSteps: InteractionStep[];

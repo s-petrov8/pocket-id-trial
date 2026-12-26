@@ -26,6 +26,7 @@ type OidcClientDto struct {
 	PkceEnabled                         bool                     `json:"pkceEnabled"`
 	RequiresPushedAuthorizationRequests bool                     `json:"requiresPushedAuthorizationRequests"`
 	SkipConsent                         bool                     `json:"skipConsent"`
+	DeviceCodeEnabled                   bool                     `json:"deviceCodeEnabled"`
 	Credentials                         OidcClientCredentialsDto `json:"credentials"`
 	IsGroupRestricted                   bool                     `json:"isGroupRestricted"`
 	PkceSupported                       bool                     `json:"pkceSupported,omitempty"`
@@ -62,6 +63,7 @@ type OidcClientUpdateDto struct {
 	RequiresReauthentication            bool                     `json:"requiresReauthentication"`
 	RequiresPushedAuthorizationRequests bool                     `json:"requiresPushedAuthorizationRequests"`
 	SkipConsent                         bool                     `json:"skipConsent"`
+	DeviceCodeEnabled                   *bool                    `json:"deviceCodeEnabled"`
 	Credentials                         OidcClientCredentialsDto `json:"credentials"`
 	LaunchURL                           *string                  `json:"launchURL" binding:"omitempty,url"`
 	HasLogo                             bool                     `json:"hasLogo"`
@@ -143,12 +145,21 @@ type ScopeInfoDto struct {
 	Key         string `json:"key"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
+	Icon        string `json:"icon,omitempty"`
 	BuiltIn     bool   `json:"builtIn"`
 }
 
+// RequestedAPIDto is the API a client asks access to, for the consent screen
+type RequestedAPIDto struct {
+	Name     string `json:"name"`
+	Audience string `json:"audience"`
+}
+
 type DeviceCodeInfoDto struct {
-	Scope                    []string              `json:"scope"`
-	ScopeInfo                []ScopeInfoDto        `json:"scopeInfo"`
+	Scope     []string       `json:"scope"`
+	ScopeInfo []ScopeInfoDto `json:"scopeInfo"`
+	// API is the API the tokens are issued for, when the client asked for one
+	API                      *RequestedAPIDto      `json:"api,omitempty"`
 	ReauthenticationRequired bool                  `json:"reauthenticationRequired"`
 	Client                   OidcClientMetaDataDto `json:"client"`
 }

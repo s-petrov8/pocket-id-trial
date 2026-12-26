@@ -6,7 +6,7 @@ import tailwindcss from '@tailwindcss/vite';
 import sbom from 'rollup-plugin-sbom';
 import Icons from 'unplugin-icons/vite';
 import { defineConfig, type Plugin, lazyPlugins } from 'vite-plus';
-import packageJson from './package.json' with { type: 'json' };
+import { scopeIcons } from './vite-plugin-scope-icons';
 
 export default defineConfig(() => {
 	const frontendSbom = sbom({
@@ -28,14 +28,11 @@ export default defineConfig(() => {
 					fallback: 'index.html',
 					pages: process.env.BUILD_OUTPUT_PATH ?? '../backend/frontend/dist',
 					precompress: true
-				}),
-				version: {
-					name: process.env.NEXT_VERSION ?? packageJson.version,
-					pollInterval: 0
-				}
+				})
 			}),
 			tailwindcss(),
 			Icons({ compiler: 'svelte' }),
+			scopeIcons(),
 			frontendSbom,
 			paraglideVitePlugin({
 				project: './project.inlang',

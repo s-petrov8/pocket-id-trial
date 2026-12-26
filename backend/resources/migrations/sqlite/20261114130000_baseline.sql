@@ -75,6 +75,13 @@ CREATE TABLE "users"
     email_verification_deadline DATETIME
 );
 
+CREATE TABLE user_preferences (
+    user_id TEXT NOT NULL PRIMARY KEY REFERENCES users ON DELETE CASCADE,
+    sign_in_notifications TEXT NOT NULL DEFAULT 'unrecognizedBrowser',
+    api_key_expiry_emails BOOLEAN NOT NULL DEFAULT TRUE,
+    email_login_codes BOOLEAN NOT NULL DEFAULT TRUE
+, pinned_apps BLOB NOT NULL DEFAULT X'5B5D');
+
 CREATE TABLE "user_authorized_oidc_clients" (
     scope BLOB NOT NULL DEFAULT X'5B5D',
     user_id TEXT NOT NULL REFERENCES users ON DELETE CASCADE,
@@ -97,7 +104,7 @@ CREATE TABLE api_permissions (
     api_id TEXT NOT NULL REFERENCES apis(id) ON DELETE CASCADE,
     key TEXT NOT NULL,
     name TEXT NOT NULL,
-    description TEXT, allowed_for_cimd_clients BOOLEAN NOT NULL DEFAULT FALSE,
+    description TEXT, allowed_for_cimd_clients BOOLEAN NOT NULL DEFAULT FALSE, icon TEXT NOT NULL DEFAULT '',
     UNIQUE (api_id, key)
 );
 
@@ -203,7 +210,7 @@ CREATE TABLE "oidc_clients"
     access_token_duration_minutes          INTEGER NOT NULL DEFAULT 60,
     refresh_token_duration_minutes         INTEGER NOT NULL DEFAULT 43200,
     backchannel_logout_url                 TEXT NOT NULL DEFAULT ''
-, claim_mapping_policy_id TEXT REFERENCES oidc_claim_mapping_policies(id) ON DELETE SET NULL, disabled BOOLEAN NOT NULL DEFAULT FALSE);
+, claim_mapping_policy_id TEXT REFERENCES oidc_claim_mapping_policies(id) ON DELETE SET NULL, disabled BOOLEAN NOT NULL DEFAULT FALSE, device_code_disabled BOOLEAN NOT NULL DEFAULT FALSE);
 
 CREATE TABLE "reauthentication_tokens"
 (
@@ -221,7 +228,7 @@ CREATE TABLE "scim_service_providers"
     endpoint       TEXT NOT NULL,
     token          TEXT NOT NULL,
     last_synced_at DATETIME,
-    oidc_client_id TEXT NOT NULL,
+    oidc_client_id TEXT NOT NULL, skip_cert_verify BOOLEAN NOT NULL DEFAULT FALSE, disabled BOOLEAN NOT NULL DEFAULT FALSE,
     FOREIGN KEY (oidc_client_id) REFERENCES oidc_clients (id) ON DELETE CASCADE
 );
 
@@ -270,7 +277,7 @@ CREATE TABLE oidc_custom_scopes (
     key TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
     description TEXT NOT NULL
-);
+, icon TEXT NOT NULL DEFAULT '');
 
 CREATE UNIQUE INDEX user_groups_ldap_id ON user_groups (ldap_id);
 

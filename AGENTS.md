@@ -10,6 +10,7 @@ the binary for production). This file lists what isn't obvious from reading the 
 - `packages/ui/` — `@pocket-id/ui` on npm: the bits-ui based primitives, design tokens and fonts, shared with other Pocket ID projects. The frontend consumes its source via `workspace:*`, so edits apply without a build step. `release.yml` publishes it with every Pocket ID release that includes commits to it, under its own version derived from those commits and tracked by `ui-v*` tags.
 - `packages/tests/` — Playwright end-to-end tests (drives a Dockerized full stack).
 - `packages/email-templates/` — React Email templates, built into `backend/resources/email-templates`.
+- `charts/pocket-id/` — Helm chart, which always runs Pocket ID in high-availability mode on Postgres. It configures Pocket ID through the `env` and `secretEnv` maps instead of one value per setting, so a new environment variable needs no chart change, and each file in `ci/` is a values file that CI lints and renders.
 
 ## Build / test / lint
 
@@ -18,7 +19,7 @@ the binary for production). This file lists what isn't obvious from reading the 
 go test -tags=exclude_frontend,unit ./...                          # unit/integration tests
 go test -tags=exclude_frontend,unit -run TestName ./internal/...   # a single test
 # Tests that need Postgres are skipped unless POCKET_ID_TEST_POSTGRES_URL points at a server (each test creates its own database)
-docker run -d --rm --name pocket-id-test-pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:17
+docker run -d --rm --name pocket-id-test-pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:19
 POCKET_ID_TEST_POSTGRES_URL='postgres://postgres:postgres@localhost:55432/postgres?sslmode=disable' go test -tags=exclude_frontend,unit ./...
 golangci-lint run  # lint (config: backend/.golangci.yml - includes build tags)
 
@@ -49,6 +50,7 @@ cd ../../.. && pnpm test                         # = playwright test in packages
   Bold text and links are tags rendered by `formatted-message.svelte`: `<b>{name}</b>` and a link tag named after a key of its `links` prop (`<license>CC BY 4.0</license>` with `links={{ license: url }}`), so URLs stay out of the message.
 - **Emails are translated at send time.** Their text lives in `backend/resources/i18n/email/en.json` (other locales from Crowdin) and the React Email sources only reference keys through `t()`, so after changing a `.tsx` run `pnpm build` in `packages/email-templates` and commit the generated `.tmpl` files.
   An email uses the recipient's `users.locale`, else that of the admin who caused it, else English; a new UI language also needs an entry in `locales` in `backend/internal/i18n/i18n.go` and in `dateLocales` in `backend/internal/email/localizer.go`.
+  A right-to-left language also goes in `rtlLocales` in `frontend/src/lib/utils/locale.util.ts` and in `Dir` in `backend/internal/email/localizer.go`, and new UI code uses logical classes (`ms-*`, `pe-*`, `start-*`, `text-start`) and mirrors directional icons with `rtl:-scale-x-100`.
 - **Migrations are split by DB.** Raw SQL via goose in
   `backend/resources/migrations/{sqlite,postgres}/`, one `<version>_<name>.sql` file per migration
   with a `-- +goose Up` and a `-- +goose Down` section. Add a file with the same version to **both**.
@@ -82,6 +84,7 @@ cd ../../.. && pnpm test                         # = playwright test in packages
   Single components are named exports (`import { Button } from '@pocket-id/ui/button'`), compound ones are namespaces with unprefixed parts (`import * as Dialog from '@pocket-id/ui/dialog'`, then `Dialog.Content`).
   They must stay app-agnostic because Astro and other SvelteKit apps use them: no Paraglide, `$app/*`, `mode-watcher` or Pocket ID services.
   The few strings they render come from `setUiLabels` in the root layout; app behavior goes in a wrapper under `frontend/src/lib/components` (e.g. `hash-tabs.svelte`).
+- **Entry transitions set `translate` and `scale` as arbitrary properties** (`starting:[translate:0_100%]`, `starting:[scale:var(--pop-scale)]`), never `starting:translate-*` or `starting:scale-*`, because WebKit can drop Tailwind's registered `--tw-*` properties inside `@starting-style`, which made Safari skip the phone drawer's and sheet's slide-in.
 - **Icons are Solar**, bundled at build time by `unplugin-icons` (`import TrashIcon from '~icons/solar/trash-bin-minimalistic-bold'`), never Lucide, in `packages/ui` too, so its consumers need the plugin.
   Bold for actions (buttons, menu items and the "…" that opens them, command palette commands, confirm dialogs), Bold Duotone for icons that stand for something (nav items, features, setting rows, devices, claims, states), Linear for controls (close, chevrons, arrows, checkmarks, search, sidebar toggles).
 - **Groups of settings are cards, lists stay open.** On settings pages a group of fields or setting rows goes in `settings-card.svelte`, also when it is the only group on its tab.

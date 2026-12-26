@@ -87,6 +87,7 @@ func initServices(
 	outboundClients *outbound.Clients,
 	appAssetsModule *appassets.Module,
 	fileStorage storage.FileStorage,
+	cacheStorage storage.FileStorage,
 	rateLimitServices map[string]*ratelimit.RateLimitService,
 ) (svc *services, err error) {
 	svc = &services{
@@ -95,7 +96,7 @@ func initServices(
 	}
 
 	// Init the app config service
-	svc.appConfigService, err = appconfig.NewService(ctx, actors)
+	svc.appConfigService, err = appconfig.NewService(ctx, actors, db)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create app config service: %w", err)
 	}
@@ -152,30 +153,35 @@ func initServices(
 
 	svc.customClaimsModule = customclaims.New(db)
 
-	// Registrations wait for the FIDO metadata download and the revocation checks of its signing certificates, so both get a timeout the shared client doesn't have
-	// The timeout covers the whole 11 MB blob, and a download that times out isn't retried for an hour
+	// The FIDO metadata downloads and the revocation checks of their signing certificates get a timeout the shared client doesn't have, because registrations wait for the checks
+	// The timeout covers the whole 11 MB blob, and a download that times out waits for the downloader's retry interval
 	fidoMetadataClient := &http.Client{Transport: httpClient.Transport, Timeout: 30 * time.Second}
 	// go-webauthn makes the revocation checks through a package-level client, and an unreachable revocation server counts as not revoked, so they may give up early
 	revoke.HTTPClient = &http.Client{Transport: httpClient.Transport, Timeout: 10 * time.Second}
 
 	// An empty URL keeps the FIDO metadata from ever being downloaded
-	var fidoMetadataURL string
+	var fidoMetadataURL, convenienceMetadataURL string
 	if common.EnvConfig.FidoMetadataURL != common.URLDisabled {
 		fidoMetadataURL = common.EnvConfig.FidoMetadataURL
 	}
+	if common.EnvConfig.FidoConvenienceMetadataURL != common.URLDisabled {
+		convenienceMetadataURL = common.EnvConfig.FidoConvenienceMetadataURL
+	}
 
 	svc.webauthnModule, err = webauthn.New(webauthn.Dependencies{
-		DB:              db,
-		Actors:          actors,
-		AppURL:          common.EnvConfig.AppURL,
-		TopOrigins:      common.EnvConfig.AllowedFrameAncestors,
-		HTTPClient:      fidoMetadataClient,
-		FidoMetadataURL: fidoMetadataURL,
-		Sessions:        svc.sessionModule,
-		AuditLog:        svc.auditLogsModule,
-		AppConfig:       svc.appConfigService,
+		DB:                     db,
+		Actors:                 actors,
+		AppURL:                 common.EnvConfig.AppURL,
+		TopOrigins:             common.EnvConfig.AllowedFrameAncestors,
+		FileStorage:            fileStorage,
+		MetadataHTTPClient:     fidoMetadataClient,
+		AttestationMetadataURL: fidoMetadataURL,
+		DisplayMetadataURL:     convenienceMetadataURL,
+		Sessions:               svc.sessionModule,
+		AuditLog:               svc.auditLogsModule,
+		AppConfig:              svc.appConfigService,
 		// Disable in test environment
-		CleanupDisabled: common.EnvConfig.AppEnv.IsTest(),
+		CronJobsDisabled: common.EnvConfig.AppEnv.IsTest(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create WebAuthn module: %w", err)
@@ -195,9 +201,11 @@ func initServices(
 	}
 
 	svc.scimSyncModule, err = scimsync.New(scimsync.Dependencies{
-		DB:         db,
-		Actors:     actors,
-		HTTPClient: outboundClients.Client(outbound.PurposeSCIM),
+		DB:                       db,
+		Actors:                   actors,
+		HTTPClient:               outboundClients.Client(outbound.PurposeSCIM),
+		SkipCertVerifyHTTPClient: outboundClients.SCIMSkipCertVerifyClient(),
+		AppConfig:                svc.appConfigService,
 		// Disable in test environment
 		ScheduleDisabled: common.EnvConfig.AppEnv.IsTest(),
 	})
@@ -267,10 +275,11 @@ func initServices(
 		return nil, fmt.Errorf("failed to create email verification module: %w", err)
 	}
 
-	svc.usersModule, err = users.New(users.Dependencies{
+	svc.usersModule = users.New(users.Dependencies{
 		DB:                db,
 		AppConfig:         svc.appConfigService,
 		FileStorage:       fileStorage,
+		CacheStorage:      cacheStorage,
 		CustomClaims:      svc.customClaimsModule,
 		AppAssets:         svc.appAssetsModule,
 		WebAuthn:          svc.webauthnModule,
@@ -279,13 +288,7 @@ func initServices(
 		EmailVerification: svc.emailVerificationModule,
 		OwnAccountLimiter: ownAccountLimiter,
 		AuditLog:          svc.auditLogsModule,
-		Actors:            actors,
-		// Disable in test environment
-		CleanupDisabled: common.EnvConfig.AppEnv.IsTest(),
 	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create users module: %w", err)
-	}
 
 	svc.ldapSyncModule, err = ldapsync.New(ldapsync.Dependencies{
 		DB:                db,
@@ -349,6 +352,7 @@ func initServices(
 	}
 
 	svc.environmentModule = environment.New(environment.Dependencies{
+		DB:                          db,
 		HTTPClient:                  httpClient,
 		SQLiteOnNetworkedFilesystem: sqliteOnNetworkedFilesystem,
 	})

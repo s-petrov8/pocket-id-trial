@@ -1,4 +1,5 @@
 <script lang="ts">
+	import PagedBanner from '#lib/components/paged-banner.svelte';
 	import AppearancePreview from '#lib/components/appearance/appearance-preview.svelte';
 	import {
 		appearance,
@@ -8,14 +9,15 @@
 		fonts,
 		layouts,
 		radii,
+		signInLayouts,
 		type Font,
-		type Layout
+		type Layout,
+		type SignInLayout
 	} from '#lib/components/appearance/appearance.svelte.ts';
 	import { m } from '#lib/paraglide/messages.js';
 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
 	import type { AllAppConfig } from '#lib/types/application-configuration.type.ts';
 	import { deepEqual } from '#lib/utils/form-util.ts';
-	import * as Alert from '@pocket-id/ui/alert';
 	import { Badge } from '@pocket-id/ui/badge';
 	import { Button } from '@pocket-id/ui/button';
 	import { Input } from '@pocket-id/ui/input';
@@ -69,12 +71,19 @@
 </script>
 
 <div class="flex w-full flex-col">
-	{#if envOverrides.has('appearance')}
-		<Alert.Root variant="info" class="mb-6">
-			<LockIcon />
-			<Alert.Title>{m.config_set_by_env()}</Alert.Title>
-			<Alert.Description>{m.config_set_by_env_description()}</Alert.Description>
-		</Alert.Root>
+	{#if envOverrides.has('appearance') && !$appConfigStore.uiConfigDisabled}
+		<div class="mb-6">
+			<PagedBanner
+				items={[
+					{
+						tone: 'info',
+						title: m.config_set_by_env(),
+						description: m.config_set_by_env_description(),
+						icon: LockIcon
+					}
+				]}
+			/>
+		</div>
 	{/if}
 	<!-- Layout and Colors share one preview, which stays beside both while they scroll past -->
 	<!-- On phones it sits between them, on desktop it spans both rows of the second column -->
@@ -88,22 +97,27 @@
 			<RadioGroup.Root
 				aria-label={m.appearance_layout()}
 				class="flex flex-col gap-2"
-				bind:value={() => appearance.value.layout, (v) => (appearance.value.layout = v as Layout)}
+				bind:value={() => appearance.value.layout, (v) => appearance.setLayout(v as Layout)}
 			>
 				{#each layouts as layout (layout.value)}
+					<!-- The name alone labels the option, so the description is read as its description -->
 					<RadioGroup.Item
 						value={layout.value}
+						aria-labelledby="{uid}-{layout.value}"
+						aria-describedby="{uid}-{layout.value}-description"
 						class={cn(tileClass, 'flex items-center gap-4 p-2.5 pe-4')}
 					>
 						{#snippet children({ checked })}
 							<AppearancePreview layout={layout.value} class="w-24 shrink-0" />
-							<span class="text-control min-w-0 flex-1 font-medium">{layout.label()}</span>
-							<CheckIcon
-								class={cn(
-									'text-primary-control size-5 shrink-0 transition-opacity',
-									!checked && 'opacity-0'
-								)}
-							/>
+							<span class="flex min-w-0 flex-1 flex-col">
+								<span id="{uid}-{layout.value}" class="text-control font-medium">
+									{layout.label()}
+								</span>
+								<span id="{uid}-{layout.value}-description" class="text-caption text-fg-muted">
+									{layout.description()}
+								</span>
+							</span>
+							{@render check(checked)}
 						{/snippet}
 					</RadioGroup.Item>
 				{/each}
@@ -131,6 +145,39 @@
 		<SurfacesSection class="max-lg:shadow-none lg:col-start-1 lg:row-start-2" {disabled} />
 	</div>
 
+	<PreviewSection title={m.appearance_sign_in_layout()} preview={signInPreview} {disabled}>
+		<RadioGroup.Root
+			aria-label={m.appearance_sign_in_layout()}
+			class="flex flex-col gap-2"
+			bind:value={
+				() => appearance.value.signInLayout,
+				(v) => (appearance.value.signInLayout = v as SignInLayout)
+			}
+		>
+			{#each signInLayouts as layout (layout.value)}
+				<RadioGroup.Item
+					value={layout.value}
+					aria-labelledby="{uid}-signin-{layout.value}"
+					aria-describedby="{uid}-signin-{layout.value}-description"
+					class={cn(tileClass, 'flex items-center gap-4 p-2.5 pe-4')}
+				>
+					{#snippet children({ checked })}
+						<AppearancePreview screen="signin" signInLayout={layout.value} class="w-24 shrink-0" />
+						<span class="flex min-w-0 flex-1 flex-col">
+							<span id="{uid}-signin-{layout.value}" class="text-control font-medium">
+								{layout.label()}
+							</span>
+							<span id="{uid}-signin-{layout.value}-description" class="text-caption text-fg-muted">
+								{layout.description()}
+							</span>
+						</span>
+						{@render check(checked)}
+					{/snippet}
+				</RadioGroup.Item>
+			{/each}
+		</RadioGroup.Root>
+	</PreviewSection>
+
 	<PreviewSection title={m.appearance_typography()} preview={typePreview} {disabled}>
 		<div class="flex flex-col gap-3">
 			<p id="{uid}-font" class="text-control text-fg font-medium">{m.appearance_title_font()}</p>
@@ -149,11 +196,14 @@
 							value={option.value}
 							class={cn(tileClass, 'flex h-28 flex-col justify-between p-3.5')}
 						>
-							<span class="text-[34px] leading-none" style:font-family={fontFamily(option.value)}
-								>Aa</span
-							>
-							{@const name = option.label ?? customFont?.name}
-							<span class="text-caption text-fg-muted w-full truncate" title={name}>{name}</span>
+							{#snippet children({ checked })}
+								<span class="text-[34px] leading-none" style:font-family={fontFamily(option.value)}
+									>Aa</span
+								>
+								{@const name = option.label ?? customFont?.name}
+								<span class="text-caption text-fg-muted w-full truncate" title={name}>{name}</span>
+								{@render check(checked, 'absolute top-3 end-3')}
+							{/snippet}
 						</RadioGroup.Item>
 					{/each}
 				</RadioGroup.Root>
@@ -189,12 +239,15 @@
 						value={String(size.value)}
 						class={cn(tileClass, 'flex flex-col items-start gap-3 p-3.5')}
 					>
-						<span
-							aria-hidden="true"
-							class="flex h-6 items-end leading-none"
-							style:font-size="{size.value + 6}px">Aa</span
-						>
-						<span class="text-control font-medium">{size.label()}</span>
+						{#snippet children({ checked })}
+							<span
+								aria-hidden="true"
+								class="flex h-6 items-end leading-none"
+								style:font-size="{size.value + 6}px">Aa</span
+							>
+							<span class="text-control font-medium">{size.label()}</span>
+							{@render check(checked, 'absolute top-3 end-3')}
+						{/snippet}
 					</RadioGroup.Item>
 				{/each}
 			</RadioGroup.Root>
@@ -205,24 +258,26 @@
 		<RadioGroup.Root
 			aria-label={m.appearance_corner_radius()}
 			orientation="horizontal"
-			class="grid grid-cols-5 gap-2"
+			class="grid grid-cols-3 gap-2"
 			bind:value={
 				() => String(appearance.value.radius), (v) => (appearance.value.radius = Number(v))
 			}
 		>
+			<!-- The tiles take the text size tiles' shape and wrap onto a second row, so each has room for its check -->
 			{#each radii as option (option.value)}
 				<RadioGroup.Item
 					value={String(option.value)}
-					class={cn(tileClass, 'flex flex-col items-center gap-3 px-1 pt-4 pb-3')}
+					class={cn(tileClass, 'flex flex-col items-start gap-3 p-3.5')}
 				>
-					<span
-						aria-hidden="true"
-						class="border-fg size-8 border-t-2 border-l-2"
-						style:border-top-left-radius="{option.value * 16}px"
-					></span>
-					<span class="text-caption text-fg-muted w-full truncate text-center"
-						>{option.label()}</span
-					>
+					{#snippet children({ checked })}
+						<span
+							aria-hidden="true"
+							class="border-fg size-6 border-s-2 border-t-2"
+							style:border-top-left-radius="{option.value * 12}px"
+						></span>
+						<span class="text-control font-medium">{option.label()}</span>
+						{@render check(checked, 'absolute top-3 end-3')}
+					{/snippet}
 				</RadioGroup.Item>
 			{/each}
 		</RadioGroup.Root>
@@ -230,6 +285,17 @@
 
 	<ImageSections />
 </div>
+
+<!-- Every tile marks its choice with the same check, beside a row's text or in a tile's corner -->
+{#snippet check(checked: boolean, className?: string)}
+	<CheckIcon
+		class={cn(
+			'text-primary-control size-5 shrink-0 transition-opacity',
+			!checked && 'opacity-0',
+			className
+		)}
+	/>
+{/snippet}
 
 {#snippet typePreview()}
 	<div
@@ -248,6 +314,10 @@
 			{/each}
 		</div>
 	</div>
+{/snippet}
+
+{#snippet signInPreview()}
+	<AppearancePreview screen="signin" />
 {/snippet}
 
 {#snippet radiusPreview()}

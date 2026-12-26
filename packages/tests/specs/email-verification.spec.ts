@@ -3,12 +3,12 @@ import { emailVerificationTokens, oidcClients, users } from '../data';
 import { setAppConfigValues } from '../utils/app-config.util';
 import authUtil from '../utils/auth.util';
 import { cleanupBackend } from '../utils/cleanup.util';
-import { smtpSinkConfig, test, verificationLinkPath } from '../utils/smtp.util';
+import { test, verificationLinkPath, type SmtpSink } from '../utils/smtp.util';
 import { saveUnsavedChanges } from '../utils/unsaved-changes.util';
 
 // Requires email verification and points Pocket ID at the SMTP sink, so the verification links can be followed
-async function requireEmailVerificationWithSmtp(request: APIRequestContext) {
-	await setAppConfigValues(request, { emailVerification: 'required', ...smtpSinkConfig });
+async function requireEmailVerificationWithSmtp(request: APIRequestContext, smtp: SmtpSink) {
+	await setAppConfigValues(request, { emailVerification: 'required', ...smtp.config });
 }
 
 // Builds the query of an authorization code request for the Nextcloud client
@@ -34,9 +34,9 @@ async function markCraigVerified(request: APIRequestContext) {
 }
 
 test.describe('Required email verification', () => {
-	test.beforeEach(async ({ page }) => {
+	test.beforeEach(async ({ page, smtp }) => {
 		await cleanupBackend();
-		await requireEmailVerificationWithSmtp(page.request);
+		await requireEmailVerificationWithSmtp(page.request, smtp);
 
 		// Craig is a regular user whose email is not verified yet
 		await authUtil.changeUser(page, 'craig');
@@ -56,10 +56,10 @@ test.describe('Required email verification', () => {
 	test('Unverified user cannot sign in to a client', async ({ page }) => {
 		await page.goto(`/authorize?${nextcloudAuthorizeParams().toString()}`);
 
-		await expect(page).toHaveURL(/\/interaction\/error\?error=/);
+		await expect(page).toHaveURL(/\/interaction\/error\?code=email_verification_required/);
 		await expect(
 			page.getByRole('paragraph').filter({
-				hasText: 'You must verify your email address before you can access this service.'
+				hasText: 'You must verify your email address before you can sign in to applications'
 			})
 		).toBeVisible();
 
@@ -96,12 +96,29 @@ test.describe('Required email verification', () => {
 		await expect(page).toHaveURL('/settings/apps');
 		await expect(page.getByRole('link', { name: 'My apps', exact: true })).toBeVisible();
 	});
+
+	test('Unverified user can verify their email from their account', async ({ page, smtp }) => {
+		await page.goto('/settings/account');
+		await expect(page.getByText('Verify your email address to use your account')).toBeVisible();
+		await expect(page.getByRole('tab', { name: 'Developers' })).toHaveCount(0);
+
+		await page.getByRole('button', { name: 'Send email' }).click();
+		await expect(page.getByText('Verification email sent successfully.')).toBeVisible();
+
+		await page.goto(verificationLinkPath(smtp, users.craig.email));
+		await page.waitForURL('/settings/account?emailVerificationState=success');
+		await expect(page.getByText('Verify your email address to use your account')).toHaveCount(0);
+		await expect(page.getByRole('tab', { name: 'Developers' })).toBeVisible();
+
+		await page.goto('/settings/apps');
+		await expect(page).toHaveURL('/settings/apps');
+	});
 });
 
 test.describe('Email change with required verification', () => {
-	test.beforeEach(async ({ page }) => {
+	test.beforeEach(async ({ page, smtp }) => {
 		await cleanupBackend();
-		await requireEmailVerificationWithSmtp(page.request);
+		await requireEmailVerificationWithSmtp(page.request, smtp);
 		await markCraigVerified(page.request);
 		await authUtil.changeUser(page, 'craig');
 	});
@@ -145,7 +162,7 @@ test.describe('Email change with required verification', () => {
 
 test('Signing up sends a verification link that unlocks the account', async ({ page, smtp }) => {
 	await cleanupBackend();
-	await requireEmailVerificationWithSmtp(page.request);
+	await requireEmailVerificationWithSmtp(page.request, smtp);
 	await setAppConfigValues(page.request, { allowUserSignups: 'open' });
 	await page.context().clearCookies();
 

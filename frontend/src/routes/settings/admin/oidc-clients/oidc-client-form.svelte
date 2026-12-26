@@ -18,6 +18,7 @@
 		OidcClientLogoPreset
 	} from '#lib/types/oidc.type.ts';
 	import { cachedOidcClientLogo } from '#lib/utils/cached-asset-util.ts';
+	import { latestRequest } from '#lib/utils/latest-request-util.ts';
 	import { debounced } from '#lib/utils/debounce-util.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
 	import { preventDefault } from '#lib/utils/event-util.ts';
@@ -68,17 +69,19 @@
 			message: m.token_lifetime_whole_minutes()
 		});
 
+	// A metadata document owns the name and the redirect URIs, so the form shows them as they are and leaves judging them to the server
 	const formSchema = z.object({
-		name: z.string().min(2).max(50),
+		name: isCIMDClient ? z.string() : z.string().min(2).max(50),
 		notes: z.string().max(5000),
-		callbackURLs: z.array(callbackUrlSchema).default([]),
-		logoutCallbackURLs: z.array(callbackUrlSchema).default([]),
+		callbackURLs: z.array(isCIMDClient ? z.string() : callbackUrlSchema).default([]),
+		logoutCallbackURLs: z.array(isCIMDClient ? z.string() : callbackUrlSchema).default([]),
 		backchannelLogoutURL: z.url().or(z.literal('')),
 		isPublic: z.boolean(),
 		pkceEnabled: z.boolean(),
 		requiresReauthentication: z.boolean(),
 		requiresPushedAuthorizationRequests: z.boolean(),
 		skipConsent: z.boolean(),
+		deviceCodeEnabled: z.boolean(),
 		launchURL: optionalUrl,
 		logoUrl: optionalUrl,
 		darkLogoUrl: optionalUrl,
@@ -99,6 +102,7 @@
 		requiresReauthentication: existingClient.requiresReauthentication,
 		requiresPushedAuthorizationRequests: existingClient.requiresPushedAuthorizationRequests,
 		skipConsent: existingClient.skipConsent,
+		deviceCodeEnabled: existingClient.deviceCodeEnabled,
 		launchURL: existingClient.launchURL || '',
 		logoUrl: '',
 		darkLogoUrl: '',
@@ -113,6 +117,7 @@
 		backchannel: !!$inputs.backchannelLogoutURL.value,
 		consent: $inputs.skipConsent.value,
 		par: $inputs.requiresPushedAuthorizationRequests.value,
+		deviceCode: !$inputs.deviceCodeEnabled.value,
 		access: $inputs.accessTokenDurationMinutes.value !== defaultAccessTokenMinutes,
 		refresh: $inputs.refreshTokenDurationMinutes.value !== defaultRefreshTokenMinutes,
 		claims: !!$inputs.claimMappingPolicyId.value
@@ -124,19 +129,24 @@
 	// Every policy loaded so far, so the selected one keeps its label when a search no longer returns it
 	let knownPolicies = $state(claimMappingPolicies ?? []);
 	let isPolicySearchLoading = $state(false);
+	const latestPolicySearch = latestRequest();
 	const onPolicySearch = debounced(
-		async (search: string) => {
-			const result = await policyService.listClaimMappingPolicies({
-				search,
-				pagination: { page: 1, limit: 20 },
-				sort: { column: 'isDefault', direction: 'desc' }
-			});
-			policyResults = result.data;
-			knownPolicies = [
-				...knownPolicies,
-				...result.data.filter((p) => !knownPolicies.some((known) => known.id === p.id))
-			];
-		},
+		(search: string) =>
+			latestPolicySearch(async (signal) => {
+				const result = await policyService.listClaimMappingPolicies(
+					{
+						search,
+						pagination: { page: 1, limit: 20 },
+						sort: { column: 'isDefault', direction: 'desc' }
+					},
+					signal
+				);
+				policyResults = result.data;
+				knownPolicies = [
+					...knownPolicies,
+					...result.data.filter((p) => !knownPolicies.some((known) => known.id === p.id))
+				];
+			}),
 		300,
 		(loading) => (isPolicySearchLoading = loading)
 	);
@@ -264,16 +274,17 @@
 {/snippet}
 
 {#snippet switchRow(
-	key: 'skipConsent' | 'requiresPushedAuthorizationRequests',
+	key: 'skipConsent' | 'requiresPushedAuthorizationRequests' | 'deviceCodeEnabled',
 	title: string,
-	description: string | undefined,
-	isChanged: boolean
+	description: string,
+	isChanged: boolean,
+	defaultValue = false
 )}
 	<SettingRow
 		{title}
 		{description}
 		changed={isChanged}
-		onReset={() => ($inputs[key].value = false)}
+		onReset={() => ($inputs[key].value = defaultValue)}
 	>
 		{#snippet control(props)}
 			<Switch {...props} bind:checked={$inputs[key].value} />
@@ -426,8 +437,15 @@
 				{@render switchRow(
 					'requiresPushedAuthorizationRequests',
 					m.requires_pushed_authorization_requests(),
-					undefined,
+					m.requires_pushed_authorization_requests_description(),
 					changed.par
+				)}
+				{@render switchRow(
+					'deviceCodeEnabled',
+					m.device_code_enabled(),
+					m.device_code_enabled_description(),
+					changed.deviceCode,
+					true
 				)}
 			</div>
 		</SettingsCard>
@@ -502,7 +520,7 @@
 							class="text-control text-fg focus-visible:outline-ring inline-flex w-fit items-center gap-1 rounded-xs font-medium hover:underline focus-visible:outline-2 focus-visible:outline-offset-2"
 						>
 							{m.see_the_claims_in_name({ name: appliedPolicy.name })}
-							<ArrowRightIcon class="size-3.5" />
+							<ArrowRightIcon class="size-3.5 rtl:-scale-x-100" />
 						</a>
 					{/if}
 				</div>

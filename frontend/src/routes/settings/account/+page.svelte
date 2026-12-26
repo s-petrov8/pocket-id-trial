@@ -3,6 +3,7 @@
 	import ProfilePictureSettings from '#lib/components/form/profile-picture-settings.svelte';
 	import FormattedMessage from '#lib/components/formatted-message.svelte';
 	import HashTabs from '#lib/components/hash-tabs.svelte';
+	import PagedBanner, { type BannerItem } from '#lib/components/paged-banner.svelte';
 	import SettingRow from '#lib/components/setting-row.svelte';
 	import * as Tabs from '@pocket-id/ui/tabs';
 	import { m } from '#lib/paraglide/messages.js';
@@ -11,14 +12,14 @@
 	import userStore from '#lib/stores/user-store.ts';
 	import { isEmailVerificationPending } from '#lib/utils/email-verification-util.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
+	import { formatRelativeTime } from '#lib/utils/locale.util.ts';
 	import LanguagesIcon from '~icons/solar/translation-2-bold-duotone';
-	import { formatDistanceToNow } from 'date-fns';
 	import { toast } from 'svelte-sonner';
 	import AccountForm from './account-form.svelte';
 	import ApiKeysRow from './api-keys-row.svelte';
+	import EmailPreferences from './email-preferences.svelte';
 	import LocalePicker from './locale-picker.svelte';
 	import PasskeyList from './passkey-list.svelte';
-	import TaskBanner, { type AccountTask } from './task-banner.svelte';
 
 	let { data } = $props();
 
@@ -30,9 +31,11 @@
 
 	const user = $derived($userStore ?? data.account);
 	const emailRequired = $derived(isEmailVerificationPending(user, $appConfigStore));
+	// API keys stay out of reach until the email is verified, so the tab would only lead to failing requests
+	const showDevelopers = $derived(data.features?.apiKeys.enabled && !emailRequired);
 
 	const tasks = $derived.by(() => {
-		const list: AccountTask[] = [];
+		const list: BannerItem[] = [];
 		if (
 			$appConfigStore.emailVerification !== 'disabled' &&
 			!user.emailVerified &&
@@ -40,7 +43,6 @@
 		) {
 			const deadline = user.emailVerificationDeadline;
 			list.push({
-				id: 'email',
 				tone: emailRequired ? 'destructive' : 'warning',
 				title: emailRequired
 					? m.email_verification_required_warning()
@@ -50,7 +52,7 @@
 							m.email_verification_only_page(),
 							deadline &&
 								m.email_verification_deadline_description({
-									time: formatDistanceToNow(deadline, { addSuffix: true })
+									time: formatRelativeTime(deadline)
 								})
 						]
 							.filter(Boolean)
@@ -61,7 +63,6 @@
 		}
 		if (passkeys.length === 0) {
 			list.push({
-				id: 'passkey',
 				tone: 'destructive',
 				title: m.add_a_passkey(),
 				description: m.auth_skip_passkey_description(),
@@ -69,7 +70,6 @@
 			});
 		} else if (passkeys.length === 1) {
 			list.push({
-				id: 'passkey',
 				tone: 'warning',
 				title: m.add_backup_passkey(),
 				description: m.add_backup_passkey_description({ name: passkeys[0].name }),
@@ -125,7 +125,7 @@
 			<p
 				class="text-control text-fg-muted flex flex-wrap items-baseline gap-x-2 gap-y-1 wrap-anywhere"
 			>
-				<span>@{user.username}</span>
+				<span dir="ltr">@{user.username}</span>
 				{#if user.email}
 					<span class="min-w-0 max-sm:basis-full"
 						><span aria-hidden="true" class="me-2 max-sm:hidden">·</span>{user.email}</span
@@ -138,7 +138,7 @@
 	<!-- Svelte leaves anchor nodes behind, so :empty never matches and the wrapper hides when it holds no element -->
 	<div class="flex flex-col gap-3 not-has-[*]:hidden">
 		<EmailVerificationStateBox />
-		<TaskBanner {tasks} />
+		<PagedBanner items={tasks} />
 	</div>
 
 	<!-- Inactive panels stay mounted, so unsaved profile edits survive a look at another tab -->
@@ -152,7 +152,7 @@
 						<span class="text-fg-muted tabular-nums">{passkeys.length}</span>
 					</Tabs.Trigger>
 					<Tabs.Trigger value="preferences">{m.preferences()}</Tabs.Trigger>
-					{#if data.features?.apiKeys.enabled}
+					{#if showDevelopers}
 						<Tabs.Trigger value="developers">{m.developers()}</Tabs.Trigger>
 					{/if}
 				</Tabs.List>
@@ -180,11 +180,14 @@
 					<LocalePicker {...props} />
 				{/snippet}
 			</SettingRow>
+			{#await Promise.all([data.preferences, data.apiKeyCount]) then [preferences, apiKeyCount]}
+				<EmailPreferences account={user} {preferences} hasApiKeys={apiKeyCount > 0} />
+			{/await}
 		</Tabs.Content>
 
-		{#if data.features?.apiKeys.enabled}
+		{#if showDevelopers}
 			<Tabs.Content value="developers" class="*:first:-mt-4">
-				<ApiKeysRow />
+				<ApiKeysRow count={data.apiKeyCount} />
 			</Tabs.Content>
 		{/if}
 	</HashTabs>

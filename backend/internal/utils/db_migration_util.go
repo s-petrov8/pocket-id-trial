@@ -12,7 +12,6 @@ import (
 
 	"github.com/pressly/goose/v3"
 	goosedb "github.com/pressly/goose/v3/database"
-	"github.com/pressly/goose/v3/lock"
 
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/resources"
@@ -21,7 +20,7 @@ import (
 const (
 	// baselineMigrationVersion is the version of the migration that creates the whole schema Pocket ID v3 started with
 	// The migrations of earlier versions are not part of this version, so a schema older than the baseline cannot be migrated
-	baselineMigrationVersion = 20261114130000
+	baselineMigrationVersion int64 = 20261114130000
 
 	// migrationFilesTable keeps a copy of the migration files of every Pocket ID version that ran against the database
 	// An older version needs them to roll back the migrations it doesn't know
@@ -42,18 +41,9 @@ func CheckMigrationVersionSupported(version int64) error {
 }
 
 // MigrateDatabase applies the embedded migrations to the database
-// If the database has migrations of a newer Pocket ID version, they are rolled back first, as long as downgrades are allowed
+// If the database has migrations of a newer Pocket ID version, they are rolled back first when downgrades are allowed, and kept otherwise
 func MigrateDatabase(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider) error {
-	dialect := migrationDialect(dbProvider)
-	store, err := goosedb.NewStore(dialect, goose.DefaultTablename)
-	if err != nil {
-		return fmt.Errorf("failed to create the migration store: %w", err)
-	}
-	files, err := fs.Sub(resources.FS, "migrations/"+string(dbProvider))
-	if err != nil {
-		return fmt.Errorf("failed to open the embedded migrations: %w", err)
-	}
-	provider, err := newMigrationProvider(sqlDb, dialect, files)
+	files, provider, err := embeddedMigrations(sqlDb, dbProvider)
 	if err != nil {
 		return err
 	}
@@ -65,7 +55,7 @@ func MigrateDatabase(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbPro
 	}
 
 	// Roll back the migrations of a newer Pocket ID version, then apply the ones of this version
-	err = rollBackUnknownMigrations(ctx, sqlDb, dbProvider, store, provider.ListSources())
+	err = rollBackUnknownMigrations(ctx, sqlDb, dbProvider, provider.ListSources())
 	if err != nil {
 		return err
 	}
@@ -82,11 +72,7 @@ func MigrateDatabase(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbPro
 
 // MigrateDatabaseTo applies the embedded migrations up to and including the given version to an empty database
 func MigrateDatabaseTo(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider, version int64) error {
-	files, err := fs.Sub(resources.FS, "migrations/"+string(dbProvider))
-	if err != nil {
-		return fmt.Errorf("failed to open the embedded migrations: %w", err)
-	}
-	provider, err := newMigrationProvider(sqlDb, migrationDialect(dbProvider), files)
+	_, provider, err := embeddedMigrations(sqlDb, dbProvider)
 	if err != nil {
 		return err
 	}
@@ -96,6 +82,16 @@ func MigrateDatabaseTo(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbP
 		return fmt.Errorf("failed to apply the migrations: %w", err)
 	}
 	return nil
+}
+
+// HasNewerMigrations reports whether a newer Pocket ID version applied migrations this version doesn't know, so it runs on a newer schema
+func HasNewerMigrations(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider) (bool, error) {
+	_, provider, err := embeddedMigrations(sqlDb, dbProvider)
+	if err != nil {
+		return false, err
+	}
+	unknown, err := unknownMigrations(ctx, sqlDb, dbProvider, provider.ListSources())
+	return len(unknown) > 0, err
 }
 
 // TableExists reports whether the database has a table with the given name
@@ -118,24 +114,25 @@ func migrationDialect(dbProvider common.DbProvider) goose.Dialect {
 	return goose.DialectSQLite3
 }
 
+// embeddedMigrations returns the migration files of this version and a provider that applies them
+func embeddedMigrations(sqlDb *sql.DB, dbProvider common.DbProvider) (fs.FS, *goose.Provider, error) {
+	files, err := fs.Sub(resources.FS, "migrations/"+string(dbProvider))
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to open the embedded migrations: %w", err)
+	}
+	provider, err := newMigrationProvider(sqlDb, migrationDialect(dbProvider), files)
+	if err != nil {
+		return nil, nil, err
+	}
+	return files, provider, nil
+}
+
 func newMigrationProvider(sqlDb *sql.DB, dialect goose.Dialect, files fs.FS) (*goose.Provider, error) {
-	opts := []goose.ProviderOption{
+	provider, err := goose.NewProvider(dialect, sqlDb, files,
 		// Migrations of parallel branches can be merged in a different order than their versions, and they must still be applied
 		goose.WithAllowOutofOrder(true),
 		goose.WithDisableGlobalRegistry(true),
-	}
-
-	// Replicas that start at the same time must not migrate the database concurrently
-	// The table lock also works behind connection poolers such as PgBouncer, and it expires if the replica holding it crashes
-	if dialect == goose.DialectPostgres {
-		locker, err := lock.NewPostgresTableLocker()
-		if err != nil {
-			return nil, fmt.Errorf("failed to create the migration lock: %w", err)
-		}
-		opts = append(opts, goose.WithLocker(locker))
-	}
-
-	provider, err := goose.NewProvider(dialect, sqlDb, files, opts...)
+	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create the migration provider: %w", err)
 	}
@@ -175,22 +172,26 @@ func storeMigrationFiles(ctx context.Context, sqlDb *sql.DB, files fs.FS, source
 	return tx.Commit()
 }
 
-// rollBackUnknownMigrations rolls back the applied migrations that aren't part of this version, newest first, using the files the newer version stored
-func rollBackUnknownMigrations(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider, store goosedb.Store, sources []*goose.Source) error {
-	// A new database has no migrations to roll back
+// unknownMigrations returns the applied migrations that aren't part of this version, in the reverse order they were applied
+func unknownMigrations(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider, sources []*goose.Source) ([]int64, error) {
+	// A new database has no migrations yet
 	exists, err := TableExists(ctx, sqlDb, dbProvider, goose.DefaultTablename)
 	if err != nil || !exists {
-		return err
+		return nil, err
 	}
 
-	// Find the migrations this version doesn't know, in the reverse order they were applied
-	known := make(map[int64]bool, len(sources))
-	for _, source := range sources {
-		known[source.Version] = true
+	store, err := goosedb.NewStore(migrationDialect(dbProvider), goose.DefaultTablename)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create the migration store: %w", err)
 	}
 	applied, err := store.ListMigrations(ctx, sqlDb)
 	if err != nil {
-		return fmt.Errorf("failed to list the applied migrations: %w", err)
+		return nil, fmt.Errorf("failed to list the applied migrations: %w", err)
+	}
+
+	known := make(map[int64]bool, len(sources))
+	for _, source := range sources {
+		known[source.Version] = true
 	}
 	var unknown []int64
 	for _, migration := range applied {
@@ -198,11 +199,19 @@ func rollBackUnknownMigrations(ctx context.Context, sqlDb *sql.DB, dbProvider co
 			unknown = append(unknown, migration.Version)
 		}
 	}
-	if len(unknown) == 0 {
-		return nil
+	return unknown, nil
+}
+
+// rollBackUnknownMigrations rolls back the applied migrations that aren't part of this version, newest first, using the files the newer version stored
+// Without ALLOW_DOWNGRADE it keeps them and this version runs on the newer schema, so an older replica still starts during a rolling update
+func rollBackUnknownMigrations(ctx context.Context, sqlDb *sql.DB, dbProvider common.DbProvider, sources []*goose.Source) error {
+	unknown, err := unknownMigrations(ctx, sqlDb, dbProvider, sources)
+	if err != nil || len(unknown) == 0 {
+		return err
 	}
 	if !common.EnvConfig.AllowDowngrade {
-		return fmt.Errorf("the database has migrations of a newer Pocket ID version (%v), and downgrades are not allowed (set ALLOW_DOWNGRADE=true to enable)", unknown)
+		slog.WarnContext(ctx, "The database has migrations of a newer Pocket ID version, which are kept because downgrades are not allowed (set ALLOW_DOWNGRADE=true to roll them back)", slog.Any("versions", unknown))
+		return nil
 	}
 	slog.WarnContext(ctx, "Rolling back the migrations of a newer Pocket ID version", slog.Any("versions", unknown))
 

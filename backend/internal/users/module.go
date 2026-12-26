@@ -2,15 +2,12 @@ package users
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-fuego/fuego/option"
-	francishost "github.com/italypaleale/francis/host"
 	"gorm.io/gorm"
 
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
@@ -33,7 +30,6 @@ type CustomClaimUpdater interface {
 
 // AppAssetProvider serves the default profile picture an admin may have uploaded
 type AppAssetProvider interface {
-	IsDefaultProfilePictureSet() bool
 	GetAsset(ctx context.Context, name string) (io.ReadCloser, int64, string, error)
 }
 
@@ -69,6 +65,7 @@ type Dependencies struct {
 	DB                *gorm.DB
 	AppConfig         appconfig.AppConfigResolver
 	FileStorage       storage.FileStorage
+	CacheStorage      storage.FileStorage
 	CustomClaims      CustomClaimUpdater
 	AppAssets         AppAssetProvider
 	WebAuthn          PasskeyManager
@@ -77,10 +74,6 @@ type Dependencies struct {
 	EmailVerification EmailVerificationSender
 	OwnAccountLimiter OwnAccountLimiter
 	AuditLog          AuditLogger
-	Actors            francishost.Host
-
-	// CleanupDisabled skips registering the cron job that deletes unused default profile pictures, for example in tests
-	CleanupDisabled bool
 }
 
 type Module struct {
@@ -88,29 +81,12 @@ type Module struct {
 	handler *handler
 }
 
-func New(deps Dependencies) (*Module, error) {
-	// Register the cleanup job for the generated default profile pictures
-	if !deps.CleanupDisabled {
-		if deps.Actors == nil {
-			return nil, errors.New("actor host is required for the users cleanup cron job")
-		}
-
-		cj, err := newCleanupJob(deps.DB, deps.FileStorage)
-		if err != nil {
-			return nil, err
-		}
-
-		err = deps.Actors.RegisterBuiltInActor(cj)
-		if err != nil {
-			return nil, fmt.Errorf("error registering users cleanup cron actor %q: %w", cj.ActorType(), err)
-		}
-	}
-
+func New(deps Dependencies) *Module {
 	service := newService(deps)
 	return &Module{
 		service: service,
 		handler: newHandler(deps.AppConfig, service, deps.WebAuthn),
-	}, nil
+	}
 }
 
 func (m *Module) RegisterRoutes(r *authz.Router, profilePictureSizeLimit gin.HandlerFunc) {
@@ -167,6 +143,18 @@ func (m *Module) RegisterRoutes(r *authz.Router, profilePictureSizeLimit gin.Han
 	)
 	r.PUT("/users/me", authz.AccountWrite, httpserver.UpdateJSON(m.handler.updateCurrentUserHandler), updateCurrentUserDocs)
 	r.PATCH("/users/me", authz.AccountWrite, httpserver.UpdateJSON(m.handler.updateCurrentUserHandler), updateCurrentUserDocs)
+	r.GET("/users/me/preferences", authz.AccountRead, httpserver.JSON(http.StatusOK, m.handler.getCurrentUserPreferencesHandler),
+		option.Summary("Get current user preferences"),
+		option.Description("Retrieve which emails the currently authenticated user gets and whether they may request login codes by email"),
+		option.Tags("Users"),
+	)
+	updateCurrentUserPreferencesDocs := option.Group(
+		option.Summary("Update current user preferences"),
+		option.Description("Update the currently authenticated user's preferences, where PATCH changes only the fields in the body"),
+		option.Tags("Users"),
+	)
+	r.PUT("/users/me/preferences", authz.AccountWrite, httpserver.UpdateJSON(m.handler.updateCurrentUserPreferencesHandler), updateCurrentUserPreferencesDocs)
+	r.PATCH("/users/me/preferences", authz.AccountWrite, httpserver.UpdateJSON(m.handler.updateCurrentUserPreferencesHandler), updateCurrentUserPreferencesDocs)
 	protected.DELETE("/users/:id", authz.UsersWrite, httpserver.NoContent(m.handler.deleteUserHandler),
 		option.Summary("Delete user"),
 		option.Description("Delete a specific user by ID"),

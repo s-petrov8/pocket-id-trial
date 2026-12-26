@@ -93,14 +93,28 @@ func init() {
 		"integer_string": func(fl validator.FieldLevel) bool {
 			return validateIntegerString(fl.Field().String())
 		},
-		"email_verification": func(fl validator.FieldLevel) bool {
-			// Required verification needs emails that aren't trusted by default and the SMTP host and sender address without which no verification link can be sent
+		"session_duration": func(fl validator.FieldLevel) bool {
+			// A duration outside this range would create sessions that are already expired, which nobody could sign in with
+			minutes, err := strconv.Atoi(fl.Field().String())
+			return err != nil || (minutes >= 1 && minutes <= maxSessionDurationMinutes)
+		},
+		"smtp_enabled": func(fl validator.FieldLevel) bool {
+			// Emails can only be turned on with the host and sender address every email needs
 			parent := fl.Parent()
-			return fl.Field().String() != "required" ||
-				(parent.FieldByName("RequireUserEmail").String() == "true" &&
-					parent.FieldByName("EmailsVerified").String() == "false" &&
-					parent.FieldByName("SmtpHost").String() != "" &&
-					parent.FieldByName("SmtpFrom").String() != "")
+			return fl.Field().String() != "true" ||
+				(parent.FieldByName("SmtpHost").String() != "" && parent.FieldByName("SmtpFrom").String() != "")
+		},
+		"needs_smtp": func(fl validator.FieldLevel) bool {
+			return fl.Field().String() != "true" || fl.Parent().FieldByName("SmtpEnabled").String() == "true"
+		},
+		"email_verification": func(fl validator.FieldLevel) bool {
+			// Verification links go out by email, and required verification also needs emails that aren't trusted by default
+			parent := fl.Parent()
+			value := fl.Field().String()
+			return value == "disabled" ||
+				(parent.FieldByName("SmtpEnabled").String() == "true" &&
+					(value != "required" ||
+						(parent.FieldByName("RequireUserEmail").String() == "true" && parent.FieldByName("EmailsVerified").String() == "false")))
 		},
 	}
 	for k, v := range validators {
@@ -157,6 +171,9 @@ func validateBooleanString(value string) bool {
 	return value == "true" || value == "false"
 }
 
+// maxSessionDurationMinutes is the longest session duration, one year like the settings form allows
+const maxSessionDurationMinutes = 525600
+
 // validateIntegerString accepts the same integer representation used by AppConfigValue.AsDurationMinutes
 func validateIntegerString(value string) bool {
 	_, err := strconv.Atoi(value)
@@ -192,8 +209,14 @@ func ValidationErrorDetails(validationError validator.FieldError) (string, strin
 		return "invalid_format", "must be either true or false"
 	case "integer_string":
 		return "invalid_format", "must be an integer"
+	case "session_duration":
+		return "out_of_range", fmt.Sprintf("must be between 1 and %d minutes", maxSessionDurationMinutes)
 	case "email_verification":
-		return "invalid_configuration", "requires user emails, an SMTP host and sender address, and forbids emails verified by default"
+		return "invalid_configuration", "requires emails to be on, and when required also user emails and no emails verified by default"
+	case "smtp_enabled":
+		return "invalid_configuration", "requires an SMTP host and sender address"
+	case "needs_smtp":
+		return "invalid_configuration", "requires emails to be on"
 	default:
 		return validationError.Tag(), "is invalid"
 	}
@@ -210,16 +233,6 @@ func ValidateClientID(clientID string) bool {
 	return validateClientIDRegex.MatchString(clientID) && !strings.HasPrefix(clientID, "~") && !fosite.LooksLikeCIMDURL(clientID)
 }
 
-// isActiveContentScheme reports whether the URL scheme can carry executable content, so it must never be accepted where a URL might later be rendered as a link
-func isActiveContentScheme(scheme string) bool {
-	switch strings.ToLower(scheme) {
-	case "javascript", "data":
-		return true
-	default:
-		return false
-	}
-}
-
 // ValidateResourceURI validates RFC 8707 resource identifiers
 func ValidateResourceURI(str string) bool {
 	if !fosite.IsValidResourceIndicatorURI(str) {
@@ -228,7 +241,7 @@ func ValidateResourceURI(str string) bool {
 
 	// Reject active-content schemes so a resource identifier can never carry executable content if it is ever surfaced as a link
 	u, _ := url.Parse(str)
-	return !isActiveContentScheme(u.Scheme)
+	return !utils.IsActiveContentScheme(u.Scheme)
 }
 
 // ValidateCallbackURL validates the input callback URL
@@ -239,7 +252,7 @@ func ValidateCallbackURL(str string) bool {
 		return false
 	}
 
-	return !isActiveContentScheme(u.Scheme)
+	return !utils.IsActiveContentScheme(u.Scheme)
 }
 
 // ValidateCallbackURLPattern validates callback URL patterns, with support for wildcards.

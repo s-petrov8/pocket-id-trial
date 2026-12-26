@@ -1,5 +1,5 @@
 import test, { expect, type APIRequestContext, type Page, type Request } from '@playwright/test';
-import { oidcClients, refreshTokens, users } from '../data';
+import { oidcClients, oneTimeAccessTokens, refreshTokens, users } from '../data';
 import { cleanupBackend } from '../utils/cleanup.util';
 import { generateIdToken } from '../utils/jwt.util';
 import * as oidcUtil from '../utils/oidc.util';
@@ -73,10 +73,8 @@ test('Authorize existing client with POST while signed in', async ({ page }, tes
 			{ fields: formFields, target: authorizeURL }
 		);
 
-		// Since the access token isn't sent with the POST request because of SameSite cookie restrictions,
-		// /authorize thinks the user is not signed in and shows the login page.
-		// The interaction page has the access token so the user just needs to click "Continue to …" to finish the flow.
-		await page.getByRole('button', { name: /^Continue to / }).click();
+		// The session cookie isn't sent with the cross-site POST, so /authorize asks for a sign-in
+		// The interaction page has the session and continues the flow on its own
 	});
 	await authorizeRequestPromise;
 });
@@ -94,6 +92,23 @@ test('Authorize existing client while not signed in', async ({ page }) => {
 	});
 });
 
+test('Authorize existing client after signing in with a login code', async ({ page }) => {
+	const oidcClient = oidcClients.nextcloud;
+	const urlParams = createUrlParams(oidcClient);
+	await page.context().clearCookies();
+
+	await page.goto(`/authorize?${urlParams.toString()}`);
+	await expect(page.getByRole('button', { name: 'Sign in with passkey' })).toBeVisible();
+	const { pathname, search } = new URL(page.url());
+
+	// After signing in, the code page returns to the interaction, which continues to the client without another click
+	const token = oneTimeAccessTokens.find((t) => !t.expired)!;
+	await page.goto(`/lc/${token.token}?redirect=${encodeURIComponent(pathname + search)}`);
+	await expectCallbackRedirect(page, oidcClient.callbackUrl, () =>
+		page.getByRole('button', { name: 'Sign in', exact: true }).click()
+	);
+});
+
 test('Authorize new client', async ({ page }) => {
 	const oidcClient = oidcClients.immich;
 	const urlParams = createUrlParams(oidcClient);
@@ -106,7 +121,7 @@ test('Authorize new client', async ({ page }) => {
 	);
 });
 
-test('Cancel on the consent screen returns access_denied to the client', async ({ page }) => {
+test('Don’t allow on the consent screen returns access_denied to the client', async ({ page }) => {
 	const oidcClient = oidcClients.immich;
 	const urlParams = createUrlParams(oidcClient);
 	await page.goto(`/authorize?${urlParams.toString()}`);
@@ -114,7 +129,7 @@ test('Cancel on the consent screen returns access_denied to the client', async (
 	await expectScopes(page, ['Email', 'Profile']);
 
 	const callbackUrl = await expectCallbackRedirect(page, oidcClient.callbackUrl, () =>
-		page.getByRole('link', { name: 'Cancel', exact: true }).click()
+		page.getByRole('link', { name: 'Don’t allow', exact: true }).click()
 	);
 	expect(callbackUrl.searchParams.get('error')).toBe('access_denied');
 	expect(callbackUrl.searchParams.get('code')).toBeNull();
@@ -247,7 +262,7 @@ test('Unknown authorize interaction shows the interaction error page', async ({
 	await page.goto(`/interaction?interaction=${crypto.randomUUID()}`, { referer: relyingPartyUrl });
 
 	await expect(page).toHaveURL(/\/interaction\/error\?error=/);
-	await expect(page.getByRole('heading', { name: 'We couldn’t sign you in' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Sign-in failed' })).toBeVisible();
 	await expect(page.getByText('OIDC interaction not found or expired')).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Go back' })).toHaveAttribute(
 		'href',
@@ -280,7 +295,7 @@ test('End session without id token hint shows confirmation page', async ({ page 
 
 	await expect(page).toHaveURL('/logout');
 	await page.getByRole('button', { name: 'Sign out' }).click();
-	await expect(page.getByRole('heading', { name: 'You’re signed out' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Signed out' })).toBeVisible();
 	await page.getByRole('link', { name: 'Sign in again' }).click();
 
 	await expect(page).toHaveURL('/login');
@@ -723,7 +738,7 @@ test('Authorize new client with device authorization flow', async ({ page }) => 
 
 	await page.getByRole('button', { name: 'Approve' }).click();
 
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 });
 
 test('Authorize new client with device authorization flow and a deselected scope', async ({
@@ -746,7 +761,7 @@ test('Authorize new client with device authorization flow and a deselected scope
 	await expect(page.getByRole('checkbox', { name: 'Profile' })).toBeChecked();
 
 	await page.getByRole('button', { name: 'Approve' }).click();
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 
 	// The deselected scope must be missing from the token the device receives and therefore from the userinfo claims
 	await page.waitForTimeout(device.interval * 1000 + 100);
@@ -781,7 +796,7 @@ test('Authorize new client with device authorization flow while not signed in', 
 
 	await page.getByRole('button', { name: 'Approve' }).click();
 
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 });
 
 // Whoever started the device request gets the tokens, so the consent screen shows even for a client the user approved before or one that skips consent
@@ -847,7 +862,7 @@ for (const scenario of [
 				await expectScopes(page, ['Email', 'Profile']);
 				expect(approvals).toHaveLength(0);
 				await page.getByRole('button', { name: 'Approve', exact: true }).click();
-				await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+				await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 			}
 
 			// Respect the device polling interval before checking the result of the user's decision
@@ -885,7 +900,7 @@ test('Authorize existing client with device authorization flow while not signed 
 
 	await page.getByRole('button', { name: 'Approve' }).click();
 
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 });
 
 test('Device authorization submits manually entered codes with Enter', async ({ page }) => {
@@ -903,7 +918,7 @@ test('Device authorization submits manually entered codes with Enter', async ({ 
 	await expectScopes(page, ['Email', 'Profile']);
 	expect(approvals).toHaveLength(0);
 	await page.getByRole('button', { name: 'Approve' }).click();
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 	expect(approvals).toHaveLength(1);
 });
 
@@ -950,8 +965,24 @@ test('Device authorization flow forces reauthentication when client requires it'
 
 	await page.getByRole('button', { name: 'Approve' }).click();
 
-	await expect(page.getByRole('heading', { name: 'Authorized' })).toBeVisible();
+	await expect(page.getByRole('heading', { name: 'Device connected' })).toBeVisible();
 	expect(reauthCalled).toBe(true);
+});
+
+test('Device authorization is rejected after the client turns it off', async ({ page }) => {
+	const client = oidcClients.immich;
+	await page.goto(`/settings/admin/oidc-clients/${client.id}`);
+	await page.getByRole('button', { name: /^Advanced/ }).click();
+	const deviceCode = page.getByRole('switch', { name: 'Allow device code sign-in' });
+	await expect(deviceCode).toBeChecked();
+	await deviceCode.click();
+	await saveUnsavedChanges(page);
+
+	const response = await page.request.post('/api/oidc/device/authorize', {
+		form: { client_id: client.id, client_secret: client.secret, scope: 'openid' }
+	});
+	expect(response.status()).toBe(400);
+	expect((await response.json()).error).toBe('invalid_grant');
 });
 
 test('Authorize client with device authorization flow with invalid code', async ({ page }) => {
@@ -982,7 +1013,7 @@ test('Authorize new client with device authorization with user group not allowed
 	await page.getByRole('button', { name: 'Approve' }).click();
 
 	await expect(
-		page.getByRole('paragraph').filter({ hasText: "You're not allowed to access this service." })
+		page.getByRole('paragraph').filter({ hasText: "You're not allowed to access this service" })
 	).toBeVisible();
 });
 

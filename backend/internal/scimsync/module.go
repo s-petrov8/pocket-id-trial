@@ -11,15 +11,18 @@ import (
 	francishost "github.com/italypaleale/francis/host"
 	"gorm.io/gorm"
 
+	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/httpserver"
 	"github.com/pocket-id/pocket-id/backend/internal/openapi"
 )
 
 type Dependencies struct {
-	DB         *gorm.DB
-	Actors     francishost.Host
-	HTTPClient *http.Client
+	DB                       *gorm.DB
+	Actors                   francishost.Host
+	HTTPClient               *http.Client
+	AppConfig                appconfig.AppConfigResolver
+	SkipCertVerifyHTTPClient *http.Client
 
 	// ScheduleDisabled keeps automatic synchronizations from being armed
 	// It's set in the test environment, where SCIM syncs are driven explicitly by the end-to-end tests
@@ -34,7 +37,7 @@ type Module struct {
 }
 
 func New(deps Dependencies) (*Module, error) {
-	service := newService(deps.DB, deps.HTTPClient)
+	service := newService(deps.DB, deps.HTTPClient, deps.SkipCertVerifyHTTPClient, deps.AppConfig)
 
 	// Register the singleton so recurring and debounced synchronizations run once for the entire cluster
 	err := deps.Actors.RegisterSingletonActor(ActorType, NewActor(service, deps.ScheduleDisabled))
@@ -44,7 +47,7 @@ func New(deps Dependencies) (*Module, error) {
 
 	return &Module{
 		service:          service,
-		handler:          newHandler(service),
+		handler:          &handler{service: service, actors: deps.Actors.Service()},
 		actors:           deps.Actors.Service(),
 		scheduleDisabled: deps.ScheduleDisabled,
 	}, nil

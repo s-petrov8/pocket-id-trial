@@ -16,7 +16,7 @@ type AppConfigVariableDto struct {
 
 type AppConfigUpdateDto struct {
 	AppName                                    string `json:"appName" binding:"required,min=1,max=30" unorm:"nfc"`
-	SessionDuration                            string `json:"sessionDuration" binding:"required,integer_string"`
+	SessionDuration                            string `json:"sessionDuration" binding:"required,integer_string,session_duration"`
 	HomePageURL                                string `json:"homePageUrl" binding:"required"`
 	EmailsVerified                             string `json:"emailsVerified" binding:"required,boolean_string"`
 	AllowOwnAccountEdit                        string `json:"allowOwnAccountEdit" binding:"required,boolean_string"`
@@ -25,6 +25,7 @@ type AppConfigUpdateDto struct {
 	SignupDefaultCustomClaims                  string `json:"signupDefaultCustomClaims" binding:"omitempty,json_custom_claims"`
 	Appearance                                 string `json:"appearance" binding:"omitempty,json"`
 	RequireUserEmail                           string `json:"requireUserEmail" binding:"required,boolean_string"`
+	SmtpEnabled                                string `json:"smtpEnabled" binding:"required,boolean_string,smtp_enabled"`
 	SmtpHost                                   string `json:"smtpHost"`
 	SmtpPort                                   string `json:"smtpPort"`
 	SmtpFrom                                   string `json:"smtpFrom" binding:"omitempty,email"`
@@ -58,10 +59,8 @@ type AppConfigUpdateDto struct {
 	WebauthnAllowSyncedPasskeys                string `json:"webauthnAllowSyncedPasskeys" binding:"required,boolean_string"`
 	WebauthnAuthenticatorAttachment            string `json:"webauthnAuthenticatorAttachment" binding:"required,oneof=any platform cross-platform"`
 	WebauthnAttestation                        string `json:"webauthnAttestation" binding:"required,oneof=none verified l1 l2 l3"`
-	EmailOneTimeAccessAsAdminEnabled           string `json:"emailOneTimeAccessAsAdminEnabled" binding:"required,boolean_string"`
-	EmailOneTimeAccessAsUnauthenticatedEnabled string `json:"emailOneTimeAccessAsUnauthenticatedEnabled" binding:"required,boolean_string"`
-	EmailLoginNotificationMode                 string `json:"emailLoginNotificationMode" binding:"required,oneof=disabled always ipAndUserAgent browserRecognition"`
-	EmailApiKeyExpirationEnabled               string `json:"emailApiKeyExpirationEnabled" binding:"required,boolean_string"`
+	DeviceLoginEnabled                         string `json:"deviceLoginEnabled" binding:"required,boolean_string"`
+	EmailOneTimeAccessAsUnauthenticatedEnabled string `json:"emailOneTimeAccessAsUnauthenticatedEnabled" binding:"required,boolean_string,needs_smtp"`
 	EmailVerification                          string `json:"emailVerification" binding:"required,oneof=disabled optional required,email_verification"`
 	CIMDURLAllowlist                           string `json:"cimdUrlAllowlist" binding:"omitempty,cimd_url_allowlist"`
 	AutoCreateOIDCClientSecret                 string `json:"autoCreateOidcClientSecret" binding:"required,boolean_string"`

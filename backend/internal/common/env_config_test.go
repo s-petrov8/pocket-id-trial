@@ -1,7 +1,9 @@
 package common
 
 import (
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -31,7 +33,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should parse valid SQLite config correctly", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "HTTP://LOCALHOST:3000")
 
 		err := parseAndValidateEnvConfig(t)
@@ -52,7 +54,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when ENCRYPTION_KEY is too short", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("ENCRYPTION_KEY", "short")
 
@@ -70,9 +72,33 @@ func TestParseEnvConfig(t *testing.T) {
 		assert.Equal(t, defaultSqliteConnString, EnvConfig.DbConnectionString)
 	})
 
+	t.Run("should reject a SQLite connection string that names a database file", func(t *testing.T) {
+		existing := filepath.Join(t.TempDir(), "auth")
+		require.NoError(t, os.WriteFile(existing, nil, 0o600))
+
+		for _, connString := range []string{"data/pocket-id.db", "file:/app/data/pocket-id.sqlite?_pragma=busy_timeout(5000)", existing} {
+			EnvConfig = defaultConfig()
+			t.Setenv("DB_CONNECTION_STRING", connString)
+			t.Setenv("APP_URL", "http://localhost:3000")
+
+			err := parseAndValidateEnvConfig(t)
+			require.ErrorContains(t, err, "must be the folder of the SQLite databases", connString)
+		}
+	})
+
+	t.Run("should derive both SQLite files from the folder and keep its query parameters", func(t *testing.T) {
+		// The file is joined with the separator of the OS, which SQLite accepts on Windows too
+		config := EnvConfigSchema{DbConnectionString: "file:/app/data?_pragma=busy_timeout(5000)"}
+		assert.Equal(t, "file:"+filepath.Join("/app/data", "pocket-id.db")+"?_pragma=busy_timeout(5000)", config.SqliteConnString("pocket-id.db"))
+		assert.Equal(t, "file:"+filepath.Join("/app/data", "francis.db")+"?_pragma=busy_timeout(5000)", config.SqliteConnString("francis.db"))
+
+		config.DbConnectionString = "data"
+		assert.Equal(t, "file:"+filepath.Join("data", "francis.db"), config.SqliteConnString("francis.db"))
+	})
+
 	t.Run("should fail with invalid APP_URL", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "€://not-a-valid-url")
 
 		err := parseAndValidateEnvConfig(t)
@@ -82,7 +108,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when APP_URL contains path", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000/path")
 
 		err := parseAndValidateEnvConfig(t)
@@ -92,7 +118,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail with invalid INTERNAL_APP_URL", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("INTERNAL_APP_URL", "€://not-a-valid-url")
 
 		err := parseAndValidateEnvConfig(t)
@@ -102,7 +128,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when INTERNAL_APP_URL contains path", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("INTERNAL_APP_URL", "http://localhost:3000/path")
 
 		err := parseAndValidateEnvConfig(t)
@@ -112,7 +138,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should parse boolean environment variables correctly", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("UI_CONFIG_DISABLED", "true")
 		t.Setenv("METRICS_ENABLED", "true")
@@ -205,7 +231,7 @@ func TestParseEnvConfig(t *testing.T) {
 	t.Run("should default audit log retention days to 90", func(t *testing.T) {
 		EnvConfig = defaultConfig()
 		t.Setenv("DB_PROVIDER", "sqlite")
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 
 		err := parseEnvConfig()
@@ -216,7 +242,7 @@ func TestParseEnvConfig(t *testing.T) {
 	t.Run("should parse audit log retention days override", func(t *testing.T) {
 		EnvConfig = defaultConfig()
 		t.Setenv("DB_PROVIDER", "sqlite")
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("AUDIT_LOG_RETENTION_DAYS", "365")
 
@@ -228,7 +254,7 @@ func TestParseEnvConfig(t *testing.T) {
 	t.Run("should fail when AUDIT_LOG_RETENTION_DAYS is non-positive", func(t *testing.T) {
 		EnvConfig = defaultConfig()
 		t.Setenv("DB_PROVIDER", "sqlite")
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("AUDIT_LOG_RETENTION_DAYS", "0")
 
@@ -248,8 +274,8 @@ func TestParseEnvConfig(t *testing.T) {
 		t.Setenv("UNIX_SOCKET", "/tmp/app.sock")
 		t.Setenv("MAXMIND_LICENSE_KEY", "test-license")
 		t.Setenv("GEOLITE_DB_PATH", "/custom/geolite.mmdb")
-		t.Setenv("ACTORS_PORT", "9999")
-		t.Setenv("ACTORS_HOST", "LOCALHOST")
+		t.Setenv("CLUSTER_PORT", "9999")
+		t.Setenv("CLUSTER_ADDRESS", "LOCALHOST")
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -257,13 +283,25 @@ func TestParseEnvConfig(t *testing.T) {
 		assert.Equal(t, "/custom/uploads", EnvConfig.UploadPath)
 		assert.Equal(t, "8080", EnvConfig.Port)
 		assert.Equal(t, "localhost", EnvConfig.Host) // lowercased
-		assert.Equal(t, "9999", EnvConfig.ActorsPort)
-		assert.Equal(t, "localhost", EnvConfig.ActorsHost) // lowercased
+		assert.Equal(t, "9999", EnvConfig.ClusterPort)
+		assert.Equal(t, "localhost", EnvConfig.ClusterAddress) // lowercased
+		assert.Equal(t, "/custom/geolite.mmdb", EnvConfig.GeoLiteDBPath)
+	})
+
+	t.Run("should keep the GeoLite database in the cache folder unless a path is set", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+		t.Setenv("APP_URL", "http://localhost:3000")
+		t.Setenv("CACHE_PATH", "/custom/cache")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join("/custom/cache", "GeoLite2-City.mmdb"), EnvConfig.GeoLiteDBPath)
 	})
 
 	t.Run("should normalize file backend and default upload path", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("FILE_BACKEND", "FILESYSTEM")
 		t.Setenv("UPLOAD_PATH", "")
@@ -276,7 +314,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail with invalid FILE_BACKEND value", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("FILE_BACKEND", "invalid")
 
@@ -287,7 +325,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS cert is set without key", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_CERT", "certificate")
 
@@ -298,7 +336,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS key is set without cert", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_KEY", "private key")
 
@@ -309,7 +347,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS cert file is set without key file", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_CERT_FILE", "/path/to/cert.pem")
 
@@ -320,7 +358,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS key file is set without cert file", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_KEY_FILE", "/path/to/key.pem")
 
@@ -331,7 +369,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when inline and file TLS configuration are combined", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_CERT", "certificate")
 		t.Setenv("TLS_KEY", "private key")
@@ -345,7 +383,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS cert file does not exist", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("TLS_CERT_FILE", "/nonexistent/cert.pem")
 
@@ -360,7 +398,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should not dismiss the SQLite storage warning by default", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 
 		err := parseAndValidateEnvConfig(t)
@@ -370,7 +408,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should not dismiss the SQLite storage warning with an unrelated value", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("DISMISS_SQLITE_STORAGE_WARNING", "true")
 
@@ -381,7 +419,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should dismiss the SQLite storage warning with the confirmation phrase", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("DISMISS_SQLITE_STORAGE_WARNING", "  I Accept The Risks  ")
 
@@ -392,7 +430,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should dismiss the SQLite storage warning with the confirmation phrase with dashes", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 		t.Setenv("DISMISS_SQLITE_STORAGE_WARNING", " I-Accept_The_Risks  ")
 
@@ -403,7 +441,7 @@ func TestParseEnvConfig(t *testing.T) {
 
 	t.Run("should fail when TLS key file does not exist", func(t *testing.T) {
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
 
 		certFile := t.TempDir() + "/cert.pem"
@@ -427,8 +465,9 @@ func TestFrancisHostConfig(t *testing.T) {
 	setBaseEnv := func(t *testing.T) {
 		t.Helper()
 		EnvConfig = defaultConfig()
-		t.Setenv("DB_CONNECTION_STRING", "file:test.db")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
 		t.Setenv("APP_URL", "http://localhost:3000")
+		t.Setenv("CLUSTER_ADDRESS", "pocket-id.example.com")
 	}
 
 	t.Run("should default to the embedded runtime", func(t *testing.T) {
@@ -436,14 +475,14 @@ func TestFrancisHostConfig(t *testing.T) {
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
-		assert.Equal(t, FrancisHostEmbedded, EnvConfig.FrancisHost)
+		assert.Equal(t, FrancisRuntimeEmbedded, EnvConfig.FrancisRuntimeAddress)
 		assert.Empty(t, EnvConfig.francisAddresses)
 		assert.True(t, EnvConfig.HasEmbeddedFrancisRuntime())
 	})
 
-	t.Run("should keep the embedded runtime when FRANCIS_HOST is empty", func(t *testing.T) {
+	t.Run("should keep the embedded runtime when FRANCIS_RUNTIME_ADDRESS is empty", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "")
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -451,21 +490,21 @@ func TestFrancisHostConfig(t *testing.T) {
 		assert.True(t, EnvConfig.HasEmbeddedFrancisRuntime())
 	})
 
-	t.Run("should keep the embedded runtime when FRANCIS_HOST is 'embedded'", func(t *testing.T) {
+	t.Run("should keep the embedded runtime when FRANCIS_RUNTIME_ADDRESS is 'embedded'", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "EMBEDDED")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "EMBEDDED")
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
-		assert.Equal(t, FrancisHostEmbedded, EnvConfig.FrancisHost) // lowercased
+		assert.Equal(t, FrancisRuntimeEmbedded, EnvConfig.FrancisRuntimeAddress) // lowercased
 		assert.Empty(t, EnvConfig.francisAddresses)
 		assert.True(t, EnvConfig.HasEmbeddedFrancisRuntime())
 	})
 
 	t.Run("should parse a single remote runtime address", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -475,8 +514,8 @@ func TestFrancisHostConfig(t *testing.T) {
 
 	t.Run("should parse a comma-separated list of remote runtime addresses", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "one.example.com:8443, two.example.com:8443 ,[2001:db8::1]:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "one.example.com:8443, two.example.com:8443 ,[2001:db8::1]:8443")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -486,27 +525,27 @@ func TestFrancisHostConfig(t *testing.T) {
 
 	t.Run("should fail when a remote runtime address has no port", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "invalid address 'francis.example.com' in FRANCIS_HOST")
+		assert.ErrorContains(t, err, "invalid address 'francis.example.com' in FRANCIS_RUNTIME_ADDRESS")
 	})
 
-	t.Run("should fail when FRANCIS_HOST only contains separators", func(t *testing.T) {
+	t.Run("should fail when FRANCIS_RUNTIME_ADDRESS only contains separators", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", " , ")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", " , ")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
-		assert.ErrorContains(t, err, "FRANCIS_HOST does not contain any address")
+		assert.ErrorContains(t, err, "FRANCIS_RUNTIME_ADDRESS does not contain any address")
 	})
 
 	t.Run("should fail when no bootstrap method is configured", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
@@ -520,8 +559,8 @@ func TestFrancisHostConfig(t *testing.T) {
 		jwtFile := t.TempDir() + "/token"
 		require.NoError(t, os.WriteFile(jwtFile, []byte("header.payload.signature"), 0600))
 
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_JWT_FILE", jwtFile)
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_JWT_FILE", jwtFile)
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -531,8 +570,8 @@ func TestFrancisHostConfig(t *testing.T) {
 
 	t.Run("should fail when the bootstrap JWT file does not exist", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_JWT_FILE", "/nonexistent/token")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_JWT_FILE", "/nonexistent/token")
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
@@ -545,9 +584,9 @@ func TestFrancisHostConfig(t *testing.T) {
 		jwtFile := t.TempDir() + "/token"
 		require.NoError(t, os.WriteFile(jwtFile, []byte("header.payload.signature"), 0600))
 
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_JWT_FILE", jwtFile)
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+		t.Setenv("FRANCIS_HOST_JWT_FILE", jwtFile)
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
@@ -556,8 +595,8 @@ func TestFrancisHostConfig(t *testing.T) {
 
 	t.Run("should fail when the bootstrap PSK is too short", func(t *testing.T) {
 		setBaseEnv(t)
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK", "too-short")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_PSK", "too-short")
 
 		err := parseAndValidateEnvConfig(t)
 		require.Error(t, err)
@@ -575,9 +614,9 @@ func TestFrancisHostConfig(t *testing.T) {
 		require.NoError(t, os.WriteFile(pskFile, []byte("bootstrap-psk-that-is-long-enough\n"), 0600))
 		require.NoError(t, os.WriteFile(caFile, []byte(caContent), 0600))
 
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST", "francis.example.com:8443")
-		t.Setenv("EXPERIMENTAL_FRANCIS_HOST_PSK_FILE", pskFile)
-		t.Setenv("EXPERIMENTAL_FRANCIS_CA_FILE", caFile)
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_PSK_FILE", pskFile)
+		t.Setenv("FRANCIS_CA_FILE", caFile)
 
 		err := parseAndValidateEnvConfig(t)
 		require.NoError(t, err)
@@ -716,4 +755,148 @@ func TestIconLibraryConfig(t *testing.T) {
 			assert.Equal(t, tt.wantEnabled, EnvConfig.IconLibraryEnabled())
 		})
 	}
+}
+
+func TestHAConfig(t *testing.T) {
+	originalConfig := EnvConfig
+	t.Cleanup(func() {
+		EnvConfig = originalConfig
+	})
+
+	t.Run("rejects SQLite", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+
+		err := parseAndValidateEnvConfig(t)
+		require.ErrorContains(t, err, "high-availability mode requires a PostgreSQL database")
+	})
+
+	t.Run("accepts PostgreSQL", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("FILE_BACKEND", "database")
+		t.Setenv("CLUSTER_ADDRESS", "10.0.0.5")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+	})
+
+	t.Run("rejects files stored on the disk of each replica", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("CLUSTER_ADDRESS", "10.0.0.5")
+
+		err := parseAndValidateEnvConfig(t)
+		require.ErrorContains(t, err, "FILE_BACKEND=filesystem can't be used with HA_ENABLED")
+	})
+
+	t.Run("accepts files stored on a folder every replica mounts", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("CLUSTER_ADDRESS", "10.0.0.5")
+		t.Setenv("FILE_BACKEND", "shared-filesystem")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, defaultFsUploadPath, EnvConfig.UploadPath)
+	})
+
+	t.Run("rejects a loopback cluster address", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("FILE_BACKEND", "database")
+		t.Setenv("CLUSTER_ADDRESS", "127.0.0.1")
+
+		err := parseAndValidateEnvConfig(t)
+		require.ErrorContains(t, err, "but it is the loopback address '127.0.0.1'")
+	})
+
+	t.Run("detects the IPv4 address of the replica", func(t *testing.T) {
+		setInterfaceAddrs(t, "127.0.0.1/8", "fe80::1/64", "2001:db8::5/64", "10.0.0.5/24")
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("FILE_BACKEND", "database")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, "10.0.0.5", EnvConfig.ClusterAddress)
+	})
+
+	t.Run("refuses to guess between several addresses", func(t *testing.T) {
+		setInterfaceAddrs(t, "10.0.0.5/24", "172.17.0.1/16")
+		EnvConfig = defaultConfig()
+		t.Setenv("HA_ENABLED", "true")
+		t.Setenv("DB_CONNECTION_STRING", "postgres://localhost/db")
+		t.Setenv("FILE_BACKEND", "database")
+
+		err := parseAndValidateEnvConfig(t)
+		require.ErrorContains(t, err, "this machine has several (10.0.0.5, 172.17.0.1): set CLUSTER_ADDRESS to one of them")
+	})
+
+	t.Run("detects the address with a standalone runtime", func(t *testing.T) {
+		setInterfaceAddrs(t, "10.0.0.5/24")
+		EnvConfig = defaultConfig()
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+		t.Setenv("FRANCIS_RUNTIME_ADDRESS", "francis.example.com:8443")
+		t.Setenv("FRANCIS_HOST_PSK", "bootstrap-psk-that-is-long-enough")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, "10.0.0.5", EnvConfig.ClusterAddress)
+	})
+
+	// A replica that runs alone is never dialed, so it listens on loopback instead of detecting an address
+	t.Run("uses loopback for a single replica", func(t *testing.T) {
+		setInterfaceAddrs(t, "10.0.0.5/24", "172.17.0.1/16")
+		EnvConfig = defaultConfig()
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, "127.0.0.1", EnvConfig.ClusterAddress)
+	})
+
+	t.Run("uses IPv6 loopback for a single replica on the IPv6 wildcard", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+		t.Setenv("CLUSTER_ADDRESS", "::")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, "::1", EnvConfig.ClusterAddress)
+	})
+
+	t.Run("keeps the configured address of a single replica", func(t *testing.T) {
+		EnvConfig = defaultConfig()
+		t.Setenv("DB_CONNECTION_STRING", "file:test")
+		t.Setenv("CLUSTER_ADDRESS", "10.0.0.7")
+
+		err := parseAndValidateEnvConfig(t)
+		require.NoError(t, err)
+		assert.Equal(t, "10.0.0.7", EnvConfig.ClusterAddress)
+	})
+}
+
+func setInterfaceAddrs(t *testing.T, cidrs ...string) {
+	t.Helper()
+
+	addrs := make([]net.Addr, len(cidrs))
+	for i, cidr := range cidrs {
+		ip, ipNet, err := net.ParseCIDR(cidr)
+		require.NoError(t, err)
+		ipNet.IP = ip
+		addrs[i] = ipNet
+	}
+
+	original := interfaceAddrs
+	interfaceAddrs = func() ([]net.Addr, error) { return addrs, nil }
+	t.Cleanup(func() {
+		interfaceAddrs = original
+	})
 }

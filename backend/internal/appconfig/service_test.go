@@ -7,16 +7,19 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-playground/validator/v10"
 	"github.com/italypaleale/francis/actor"
 	"github.com/italypaleale/francis/host/local"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
+	"github.com/pocket-id/pocket-id/backend/internal/version"
 )
 
 // setUIConfigDisabled sets common.EnvConfig.UiConfigDisabled for the duration of the test, restoring the previous global afterwards
@@ -30,32 +33,30 @@ func setUIConfigDisabled(t *testing.T, disabled bool) {
 	common.EnvConfig.UiConfigDisabled = disabled
 }
 
-// newActorBackedService creates an AppConfigService wired to an in-memory test actor host, on which the AppConfig singleton actor is registered and bootstrapped
+// newActorBackedService creates an AppConfigService wired to an in-memory test actor host, on which the AppConfig singleton actor is registered
 func newActorBackedService(t *testing.T) *AppConfigService {
 	t.Helper()
 
-	svc, _ := newActorBackedServiceWithHost(t)
+	svc, _ := newActorBackedServiceWithHost(t, testutils.NewDatabaseForTest(t), nil)
 	return svc
 }
 
-// newActorBackedServiceWithHost is newActorBackedService that also returns the actor host
-func newActorBackedServiceWithHost(t *testing.T) (*AppConfigService, *local.Host) {
+// newActorBackedServiceWithHost is newActorBackedService that also returns the actor host, whose AppConfig state starts as state
+func newActorBackedServiceWithHost(t *testing.T, db *gorm.DB, state map[string]string) (*AppConfigService, *local.Host) {
 	t.Helper()
 
 	var svc *AppConfigService
 	h := testutils.NewActorHostForTest(t, func(t *testing.T, h *local.Host) {
 		var err error
-		svc, err = NewService(t.Context(), h)
+		svc, err = NewService(t.Context(), h, db)
 		require.NoError(t, err)
 	})
 	require.NotNil(t, svc)
 
-	// The singleton actor is bootstrapped asynchronously once the host is ready.
-	// Before bootstrap runs, the actor has no state and GetConfig decodes it into a non-nil but zero config, so wait until a non-zero (bootstrapped) config is available before returning.
-	require.Eventually(t, func() bool {
-		cfg, err := svc.GetConfig(t.Context())
-		return err == nil && cfg != nil && *cfg != (AppConfigModel{})
-	}, 10*time.Second, 20*time.Millisecond, "config actor was not bootstrapped in time")
+	if state != nil {
+		err := h.SetState(t.Context(), AppConfigActorType, actor.SingletonActorID, state, nil)
+		require.NoError(t, err)
+	}
 
 	return svc, h
 }
@@ -71,7 +72,7 @@ func findConfigValue(vars []AppConfigVariable, key string) (string, bool) {
 }
 
 func TestService_NewService(t *testing.T) {
-	t.Run("bootstraps the default config when there is no state", func(t *testing.T) {
+	t.Run("returns the default config when there is no state", func(t *testing.T) {
 		setUIConfigDisabled(t, false)
 		svc := newActorBackedService(t)
 
@@ -87,7 +88,7 @@ func TestService_NewService(t *testing.T) {
 		t.Setenv("SIGNUP_DEFAULT_CUSTOM_CLAIMS", `[{"key":"role","value":"user"}]`)
 
 		// No actor host is needed when the UI config is disabled
-		svc, err := NewService(t.Context(), nil)
+		svc, err := NewService(t.Context(), nil, nil)
 		require.NoError(t, err)
 		require.NotNil(t, svc)
 
@@ -146,6 +147,12 @@ func TestService_NewService(t *testing.T) {
 				value:      "hello",
 				wantDetail: "must be an integer",
 			},
+			{
+				name:       "session duration out of range",
+				envName:    "SESSION_DURATION",
+				value:      "-1",
+				wantDetail: "must be between 1 and 525600 minutes",
+			},
 		}
 
 		for _, test := range tests {
@@ -153,7 +160,7 @@ func TestService_NewService(t *testing.T) {
 				setUIConfigDisabled(t, true)
 				t.Setenv(test.envName, test.value)
 
-				svc, err := NewService(t.Context(), nil)
+				svc, err := NewService(t.Context(), nil, nil)
 				require.Error(t, err)
 				assert.Nil(t, svc)
 				require.ErrorContains(t, err, test.envName)
@@ -438,7 +445,7 @@ func TestService_ListAppConfig(t *testing.T) {
 	t.Run("redacts sensitive values set in the environment", func(t *testing.T) {
 		setUIConfigDisabled(t, true)
 		t.Setenv("SMTP_PASSWORD", "super-secret")
-		svc, err := NewService(t.Context(), nil)
+		svc, err := NewService(t.Context(), nil, nil)
 		require.NoError(t, err)
 
 		vars, err := svc.ListAppConfig(t.Context(), true)
@@ -484,6 +491,23 @@ func TestService_EnvOverrides(t *testing.T) {
 		}
 	})
 
+	t.Run("a rule that reads several properties sees the values set in the environment", func(t *testing.T) {
+		setUIConfigDisabled(t, false)
+		t.Setenv("SMTP_ENABLED", "true")
+		t.Setenv("SMTP_HOST", "smtp.example.com")
+		t.Setenv("SMTP_FROM", "id@example.com")
+		svc := newActorBackedService(t)
+
+		required := dto.MergePatch[AppConfigUpdateDto](map[string]any{"emailVerification": "required", "requireUserEmail": "true", "emailsVerified": "false"})
+		_, err := svc.UpdateAppConfig(t.Context(), required, adminAccess)
+		require.NoError(t, err)
+
+		t.Setenv("EMAILS_VERIFIED", "true")
+		svc = newActorBackedService(t)
+		_, err = svc.UpdateAppConfig(t.Context(), required, adminAccess)
+		require.ErrorAs(t, err, new(validator.ValidationErrors))
+	})
+
 	t.Run("cross-property rules are left to saving when the UI config is enabled", func(t *testing.T) {
 		setUIConfigDisabled(t, false)
 		t.Setenv("EMAIL_VERIFICATION", "required")
@@ -492,6 +516,44 @@ func TestService_EnvOverrides(t *testing.T) {
 		cfg, err := svc.GetConfig(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, AppConfigValue(EmailVerificationRequired), cfg.EmailVerification)
+	})
+}
+
+func TestService_UpdateAppConfigNeedsThePasswordAgainForANewServer(t *testing.T) {
+	patch := func(values map[string]any) dto.Update[AppConfigUpdateDto] {
+		return dto.MergePatch[AppConfigUpdateDto](values)
+	}
+
+	t.Run("saved password", func(t *testing.T) {
+		setUIConfigDisabled(t, false)
+		svc := newActorBackedService(t)
+		_, err := svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpHost": "smtp.example.com", "smtpPassword": "secret", "ldapUrl": "ldaps://ldap.example.com", "ldapBindPassword": "secret"}), adminAccess)
+		require.NoError(t, err)
+
+		// Left out and sent back redacted both mean the password was not entered again
+		_, err = svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpHost": "smtp.attacker.example"}), adminAccess)
+		require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed))
+		_, err = svc.UpdateAppConfig(t.Context(), patch(map[string]any{"ldapUrl": "ldaps://attacker.example", "ldapBindPassword": redactedValue}), adminAccess)
+		require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed))
+
+		// Another port of the same host can be another party's server
+		_, err = svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpPort": "2525"}), adminAccess)
+		require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed))
+
+		// The same password counts as entered again, and the other settings of the server need none
+		_, err = svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpHost": "smtp2.example.com", "smtpPassword": "secret"}), adminAccess)
+		require.NoError(t, err)
+		_, err = svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpFrom": "id@example.com"}), adminAccess)
+		require.NoError(t, err)
+	})
+
+	t.Run("password from the environment", func(t *testing.T) {
+		setUIConfigDisabled(t, false)
+		t.Setenv("SMTP_PASSWORD", "secret")
+		svc := newActorBackedService(t)
+
+		_, err := svc.UpdateAppConfig(t.Context(), patch(map[string]any{"smtpHost": "smtp.attacker.example", "smtpPassword": "secret"}), adminAccess)
+		require.True(t, apperror.IsCode(err, apperror.CodeValidationFailed))
 	})
 }
 
@@ -508,7 +570,7 @@ func TestService_SecretEncryption(t *testing.T) {
 
 	t.Run("secrets are encrypted in the database", func(t *testing.T) {
 		setUIConfigDisabled(t, false)
-		svc, h := newActorBackedServiceWithHost(t)
+		svc, h := newActorBackedServiceWithHost(t, testutils.NewDatabaseForTest(t), nil)
 
 		_, err := svc.UpdateAppConfig(t.Context(), dto.Replace(AppConfigUpdateDto{
 			SmtpPassword:     "smtp-secret",
@@ -528,6 +590,56 @@ func TestService_SecretEncryption(t *testing.T) {
 		assert.Equal(t, AppConfigValue("smtp-secret"), cfg.SmtpPassword)
 		assert.Equal(t, AppConfigValue("ldap-secret"), cfg.LdapBindPassword)
 	})
+}
+
+func TestService_MixedVersions(t *testing.T) {
+	setUIConfigDisabled(t, false)
+	prevVersion := version.Current
+	t.Cleanup(func() {
+		version.Current = prevVersion
+	})
+
+	// A newer version started, and the state holds a property and a secret only that version knows, and lacks a property that was never saved
+	db := testutils.NewDatabaseForTest(t)
+	version.Current = "3.2.0"
+	_, err := version.RecordNewest(t.Context(), db)
+	require.NoError(t, err)
+	version.Current = "3.1.0"
+	newerSecret, err := (&AppConfigModel{SmtpPassword: "newer-secret"}).encryptSecrets()
+	require.NoError(t, err)
+	state := getDefaultConfig().toMap()
+	delete(state, "WebauthnAttestation")
+	state["NewerSetting"] = "newer"
+	state["NewerSecret"] = newerSecret.SmtpPassword.String()
+	svc, h := newActorBackedServiceWithHost(t, db, state)
+	savedState := func() map[string]string {
+		var saved map[string]string
+		err := h.GetState(t.Context(), AppConfigActorType, actor.SingletonActorID, &saved)
+		require.NoError(t, err)
+		return saved
+	}
+
+	// The replica fills the missing property with its default
+	cfg, err := svc.GetConfig(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, AppConfigValue("none"), cfg.WebauthnAttestation)
+
+	// An update keeps the properties only the newer version knows
+	err = svc.UpdateAppConfigValues(t.Context(), "appName", "Updated")
+	require.NoError(t, err)
+	saved := savedState()
+	assert.Equal(t, "Updated", saved["AppName"])
+	assert.Equal(t, "newer", saved["NewerSetting"])
+	assert.Equal(t, state["NewerSecret"], saved["NewerSecret"])
+
+	// A later version that removed them drops them, since no newer version started
+	version.Current = "3.3.0"
+	err = svc.UpdateAppConfigValues(t.Context(), "appName", "Updated again")
+	require.NoError(t, err)
+	saved = savedState()
+	assert.Equal(t, "Updated again", saved["AppName"])
+	assert.NotContains(t, saved, "NewerSetting")
+	assert.NotContains(t, saved, "NewerSecret")
 }
 
 func TestService_CIMDURLAllowlist(t *testing.T) {
@@ -589,26 +701,27 @@ func TestService_LoadEnvConfig(t *testing.T) {
 		for _, setting := range []struct{ name, value string }{
 			{"EMAILS_VERIFIED", "true"},
 			{"REQUIRE_USER_EMAIL", "false"},
-			{"SMTP_HOST", ""},
-			{"SMTP_FROM", ""},
+			{"SMTP_ENABLED", "false"},
 		} {
 			t.Run(setting.name, func(t *testing.T) {
 				setUIConfigDisabled(t, true)
 				t.Setenv("EMAIL_VERIFICATION", "required")
 				t.Setenv("EMAILS_VERIFIED", "false")
 				t.Setenv("REQUIRE_USER_EMAIL", "true")
+				t.Setenv("SMTP_ENABLED", "true")
 				t.Setenv("SMTP_HOST", "smtp.example.com")
 				t.Setenv("SMTP_FROM", "pocket-id@example.com")
 				t.Setenv(setting.name, setting.value)
 
 				_, err := loadEnvConfig()
-				require.ErrorContains(t, err, "EMAIL_VERIFICATION requires user emails, an SMTP host and sender address, and forbids emails verified by default")
+				require.ErrorContains(t, err, "EMAIL_VERIFICATION requires emails to be on, and when required also user emails and no emails verified by default")
 			})
 		}
 	})
 
 	t.Run("required verification accepts consistent settings", func(t *testing.T) {
 		t.Setenv("EMAIL_VERIFICATION", "required")
+		t.Setenv("SMTP_ENABLED", "true")
 		t.Setenv("SMTP_HOST", "smtp.example.com")
 		t.Setenv("SMTP_FROM", "pocket-id@example.com")
 

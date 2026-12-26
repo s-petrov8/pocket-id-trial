@@ -19,10 +19,10 @@ import (
 	"github.com/go-fuego/fuego/option"
 	"github.com/go-fuego/fuego/param"
 
-	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
+	"github.com/pocket-id/pocket-id/backend/internal/version"
 )
 
 // tags lists the groups of the API reference in the order a reader meets them in the product, each with the description shown under it
@@ -45,7 +45,7 @@ var tags = openapi3.Tags{
 	{Name: "Well Known", Description: "Discovery documents and signing keys, which OIDC clients read without authentication."},
 	{Name: "Version", Description: "The running version and the latest release."},
 	{Name: "Health", Description: "A health check for container orchestrators and load balancers."},
-	{Name: "Storage", Description: "Storage warnings for the admin UI."},
+	{Name: "Warnings", Description: "Problems with this instance that admins should fix."},
 }
 
 var ginParam = regexp.MustCompile(`:([a-zA-Z0-9_]+)`)
@@ -74,7 +74,7 @@ func Spec(routes []Route, securitySchemes openapi3.SecuritySchemes) ([]byte, err
 		fuego.WithOpenAPIConfig(fuego.OpenAPIConfig{
 			DisableLocalSave: true,
 			DisableMessages:  true,
-			Info:             &openapi3.Info{Title: "Pocket ID API", Description: "The REST API of Pocket ID.", Version: common.Version},
+			Info:             &openapi3.Info{Title: "Pocket ID API", Description: "The REST API of Pocket ID.", Version: version.Current},
 			MiddlewareConfig: fuego.MiddlewareConfig{DisableControllerSection: true, DisableMiddlewareSection: true},
 		}),
 		fuego.WithRequestContentType("application/json"),

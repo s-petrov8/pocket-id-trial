@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 
 	testingutil "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
 )
@@ -130,6 +131,49 @@ func TestDatabaseStorageOperations(t *testing.T) {
 		assert.Contains(t, paths, "walk/file2.txt")
 		assert.Contains(t, paths, "walk/nested/file3.txt")
 	})
+}
+
+func TestDatabaseStorageOpenRange(t *testing.T) {
+	testingutil.ForEachDatabase(t, func(t *testing.T, db *gorm.DB) {
+		store, err := NewDatabaseStorage(db)
+		require.NoError(t, err)
+		require.NoError(t, store.Save(t.Context(), "ranges/data.txt", bytes.NewBufferString("0123456789")))
+
+		reader, err := store.OpenRange(t.Context(), "ranges/data.txt", 3, 4)
+		require.NoError(t, err)
+		defer reader.Close()
+
+		contents, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		assert.Equal(t, "3456", string(contents))
+
+		_, err = store.OpenRange(t.Context(), "ranges/missing.txt", 0, 1)
+		assert.True(t, IsNotExist(err))
+	})
+}
+
+func TestDatabaseStorageSharesOneCopyAmongReaders(t *testing.T) {
+	store, err := NewDatabaseStorage(testingutil.NewDatabaseForTest(t))
+	require.NoError(t, err)
+	require.NoError(t, store.Save(t.Context(), "background.png", bytes.NewBufferString("first")))
+
+	// Readers that are open at the same time read the same copy
+	first, _, err := store.Open(t.Context(), "background.png")
+	require.NoError(t, err)
+	second, _, err := store.Open(t.Context(), "background.png")
+	require.NoError(t, err)
+	assert.Same(t, first.(sharedFile).row, second.(sharedFile).row)
+
+	// A new version of the same size reaches the next reader, while the open ones keep the version they opened
+	require.NoError(t, store.Save(t.Context(), "background.png", bytes.NewBufferString("other")))
+	third, _, err := store.Open(t.Context(), "background.png")
+	require.NoError(t, err)
+	contents, err := io.ReadAll(third)
+	require.NoError(t, err)
+	assert.Equal(t, "other", string(contents))
+	contents, err = io.ReadAll(first)
+	require.NoError(t, err)
+	assert.Equal(t, "first", string(contents))
 }
 
 func TestNewDatabaseStorage(t *testing.T) {

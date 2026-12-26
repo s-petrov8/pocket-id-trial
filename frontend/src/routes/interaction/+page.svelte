@@ -26,6 +26,7 @@
 	import { getAxiosErrorCode, getWebauthnErrorMessage } from '#lib/utils/error-util.ts';
 	import { cssMs } from '#lib/utils/style.ts';
 	import { startAuthentication } from '@simplewebauthn/browser';
+	import { onMount } from 'svelte';
 	import ChevronRightIcon from '~icons/solar/alt-arrow-right-linear';
 	import type { PageProps } from './$types';
 
@@ -49,8 +50,10 @@
 	const client = $derived(interactionSession.client);
 	// Metadata-document clients go by their host in body copy, because their display name is self-declared
 	const clientName = $derived(getClientIDHost(client) ?? client.name);
-	// openid shows nothing, so a request for only openid keeps the compact card
-	const hasScopes = $derived((interactionSession.scopes ?? []).some((s) => s !== 'openid'));
+	// openid shows nothing, so a request for only openid and no API keeps the compact card
+	const hasScopes = $derived(
+		!!interactionSession.api || (interactionSession.scopes ?? []).some((s) => s !== 'openid')
+	);
 	const emailVerificationRequired = $derived(failure?.code === 'email_verification_required');
 	const view = $derived(
 		redirectUrl
@@ -62,6 +65,11 @@
 					: (currentStep ?? 'authenticate')
 	);
 	const showScopes = $derived(hasScopes && (view === 'consent' || (view === 'success' && granted)));
+
+	// Someone who signed in another way, like with a login code, comes back here already signed in, so the sign-in step continues without a second click
+	onMount(() => {
+		if ($userStore && currentStep === 'authenticate') handlePipeline();
+	});
 
 	async function useDifferentAccount() {
 		await webauthnService.logout();
@@ -158,7 +166,7 @@
 	<title>{m.sign_in_to({ name: client.name })}</title>
 </svelte:head>
 
-<SignInWrapper wide={showScopes}>
+<SignInWrapper wide={showScopes} done={view === 'success'}>
 	<AuthorizeTiles {client} success={!!redirectUrl} error={!!failure} onsuccessshown={redirect} />
 
 	{#if view === 'success'}
@@ -172,7 +180,7 @@
 		>
 			<Button variant="link" class="text-body h-(--h-xl) max-w-full gap-1" href={redirectUrl}>
 				<span class="truncate">{m.auth_continue_to({ name: clientName })}</span>
-				<ChevronRightIcon />
+				<ChevronRightIcon class="rtl:-scale-x-100" />
 			</Button>
 		</div>
 	{:else}
@@ -181,7 +189,9 @@
 				? m.auth_choose_an_account()
 				: view === 'reauthenticate'
 					? m.auth_confirm_its_you()
-					: client.name}
+					: view === 'consent'
+						? m.auth_allow_access()
+						: m.auth_sign_in_to_client({ name: clientName })}
 		>
 			{#if failure}
 				{failure.closed ? m.auth_passkey_prompt_closed() : failure.message}
@@ -189,8 +199,13 @@
 				{m.auth_continue_with_chosen_account({ name: clientName })}
 			{:else if view === 'reauthenticate'}
 				{m.auth_confirm_with_passkey({ name: clientName })}
+			{:else if view === 'consent'}
+				{m.auth_client_wants_your_account({ name: clientName })}
 			{:else}
-				{m.auth_sign_in_with_your_account({ appName: $appConfigStore.appName })}
+				{m.auth_sign_in_to_client_question({
+					name: clientName,
+					appName: $appConfigStore.appName
+				})}
 			{/if}
 		</AuthHeading>
 
@@ -213,7 +228,7 @@
 								<Spinner class="size-4" />
 							{:else}
 								<ChevronRightIcon
-									class="size-4 transition-transform duration-(--dur-fast) group-hover/account:translate-x-(--nudge)"
+									class="size-4 transition-transform duration-(--dur-fast) group-hover/account:translate-x-(--nudge) rtl:-scale-x-100 rtl:group-hover/account:-translate-x-(--nudge)"
 								/>
 							{/if}
 						</span>
@@ -231,19 +246,26 @@
 		{#if showScopes && view === 'success'}
 			<!-- The granted scopes only fill the second column, because stacked under the outcome they would read as another question -->
 			<div class="max-lg:hidden">
-				<ScopeList scopes={selectedScopes} scopeInfo={interactionSession.scopeInfo ?? []} />
+				<ScopeList
+					scopes={selectedScopes}
+					scopeInfo={interactionSession.scopeInfo ?? []}
+					api={interactionSession.api}
+				/>
 			</div>
-		{:else if view !== 'success'}
-			{#if showScopes}
-				<div class="mb-6">
-					<ScopeList
-						scopes={interactionSession.scopes || []}
-						scopeInfo={interactionSession.scopeInfo ?? []}
-						bind:selectedScopes
-					/>
-				</div>
-			{/if}
+		{:else if showScopes}
+			<div class="mb-6">
+				<ScopeList
+					scopes={interactionSession.scopes || []}
+					scopeInfo={interactionSession.scopeInfo ?? []}
+					api={interactionSession.api}
+					bind:selectedScopes
+				/>
+			</div>
+		{/if}
+	{/snippet}
 
+	{#snippet actions()}
+		{#if view !== 'success'}
 			<ActionPanel>
 				<div class="flex flex-col items-center gap-3">
 					{#if view === 'verify'}
@@ -274,13 +296,16 @@
 						</Button>
 					{/if}
 					<!-- Cancel goes back through authorize, so the app hears access_denied instead of the person being left on Pocket ID -->
-					<Button
-						variant="link"
-						class={authQuietClass}
-						href={`/authorize?interaction=${encodeURIComponent(interactionSession.id)}&cancel=true`}
-					>
-						{m.cancel()}
-					</Button>
+					<!-- Signing in asks nothing of the person yet, so that step leaves it out -->
+					{#if view !== 'sign-in'}
+						<Button
+							variant="link"
+							class={authQuietClass}
+							href={`/authorize?interaction=${encodeURIComponent(interactionSession.id)}&cancel=true`}
+						>
+							{view === 'consent' ? m.auth_dont_allow() : m.cancel()}
+						</Button>
+					{/if}
 				</div>
 			</ActionPanel>
 		{/if}

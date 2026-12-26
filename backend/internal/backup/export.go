@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"path/filepath"
+	"path"
 	"strings"
 
 	"gorm.io/gorm"
@@ -262,7 +262,12 @@ func (s *ExportService) addActorsBackupToZip(ctx context.Context, zipWriter *zip
 // addUploadsToZip adds all files from the storage to the ZIP archive under the "uploads/" directory
 func (s *ExportService) addUploadsToZip(ctx context.Context, zipWriter *zip.Writer) error {
 	return s.storage.Walk(ctx, "/", func(p storage.ObjectInfo) error {
-		zipPath := filepath.Join("uploads", p.Path)
+		// The FIDO metadata is downloaded again after an import, and FIDO's terms of use don't allow passing it on
+		if strings.HasPrefix(p.Path, storage.FidoMetadataPrefix+"/") {
+			return nil
+		}
+
+		zipPath := path.Join("uploads", p.Path)
 
 		w, err := zipWriter.Create(zipPath)
 		if err != nil {

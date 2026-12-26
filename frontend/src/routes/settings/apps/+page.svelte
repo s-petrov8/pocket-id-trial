@@ -3,25 +3,28 @@
 	import { openConfirmDialog } from '#lib/components/confirm-dialog/index.ts';
 	import OidcClientAvatar from '#lib/components/oidc-client-avatar.svelte';
 	import { Button, buttonVariants } from '@pocket-id/ui/button';
+	import { cn } from '@pocket-id/ui/utils';
 	import * as DropdownMenu from '@pocket-id/ui/dropdown-menu';
 	import * as InputGroup from '@pocket-id/ui/input-group';
 	import { m } from '#lib/paraglide/messages.js';
 	import OIDCService from '#lib/services/oidc-service.ts';
+	import UserService from '#lib/services/user-service.ts';
 	import appConfigStore from '#lib/stores/application-configuration-store.ts';
 	import userStore from '#lib/stores/user-store.ts';
 	import type { Paginated } from '#lib/types/list-request.type.ts';
 	import type { AccessibleOidcClient, AuthorizedOidcClient } from '#lib/types/oidc.type.ts';
+	import { latestRequest } from '#lib/utils/latest-request-util.ts';
 	import { debounced } from '#lib/utils/debounce-util.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
+	import { formatRelativeTime } from '#lib/utils/locale.util.ts';
 	import { cssMs } from '#lib/utils/style.ts';
 	import ArrowUpRightIcon from '~icons/solar/arrow-right-up-linear';
 	import BanIcon from '~icons/solar/forbidden-circle-bold';
+	import LinkIcon from '~icons/solar/link-round-bold-duotone';
 	import PinIcon from '~icons/solar/pin-bold-duotone';
 	import PlusIcon from '~icons/solar/add-circle-bold';
 	import SearchIcon from '~icons/solar/magnifier-linear';
 	import SortIcon from '~icons/solar/sort-vertical-linear';
-	import { formatDistanceToNow } from 'date-fns';
-	import { PersistedState } from 'runed';
 	import { flip } from 'svelte/animate';
 	import { quintOut } from 'svelte/easing';
 	import { toast } from 'svelte-sonner';
@@ -36,6 +39,7 @@
 	let { data } = $props();
 
 	const oidcService = new OIDCService();
+	const userService = new UserService();
 	const requestOptions = data.appRequestOptions;
 	const otherRequestOptions = data.authorizedClientRequestOptions;
 
@@ -47,8 +51,17 @@
 	let showOtherApps = $state(false);
 	let searchInput = $state<HTMLInputElement | null>(null);
 
-	// Pins live in this browser only, as the IDs of apps with a launch link in the order the user arranged them
-	const pinnedIds = new PersistedState<string[]>('my-apps-pinned', []);
+	// Pins are saved with the account, as the IDs of apps with a launch link in the order the user arranged them
+	let pinnedIds = $state(data.pinnedApps);
+
+	// The pins change right away, and go back to the previous ones when saving fails
+	function savePins(ids: string[], previous = pinnedIds) {
+		pinnedIds = ids;
+		userService.updateCurrentPreferences({ pinnedApps: ids }).catch((e) => {
+			pinnedIds = previous;
+			axiosErrorToast(e);
+		});
+	}
 
 	// Apps the user signed in to that have no launch link, in the shape of the launchable ones
 	const otherApps = $derived(
@@ -56,15 +69,13 @@
 	);
 	// A pin whose app is no longer listed, because access was removed or it lost its launch link, stays stored but hidden
 	const pinnedApps = $derived(
-		pinnedIds.current
+		pinnedIds
 			.map((id) => clients.data.find((client) => client.id === id))
 			.filter((client) => !!client)
 	);
 	// A search hides the pinned row, so only then does the list repeat the pinned apps
 	const listedApps = $derived(
-		searchValue
-			? clients.data
-			: clients.data.filter((client) => !pinnedIds.current.includes(client.id))
+		searchValue ? clients.data : clients.data.filter((client) => !pinnedIds.includes(client.id))
 	);
 	const hasMoreApps = $derived(clients.pagination.currentPage < clients.pagination.totalPages);
 	const noMatches = $derived(
@@ -77,6 +88,8 @@
 			data.authorizedClientsWithoutLaunchURL.pagination.totalItems >
 			0
 	);
+	// Without any app to open the apps without a launch link become the page's list instead of a collapsed footnote
+	let hasLaunchableApps = $state(data.clients.pagination.totalItems > 0);
 
 	const hour = new Date().getHours();
 	const greeting = (name: string) =>
@@ -86,23 +99,28 @@
 				? m.good_afternoon_name({ name })
 				: m.good_evening_name({ name });
 
+	const latestReload = latestRequest();
+
 	async function reload(search = searchValue) {
 		for (const options of [requestOptions, otherRequestOptions]) {
 			options.search = search || undefined;
 			options.pagination!.page = 1;
 		}
 		try {
-			[clients, authorizedClients] = await Promise.all([
-				oidcService.listOwnAccessibleClients(requestOptions),
-				oidcService.listOwnAuthorizedClients(otherRequestOptions)
-			]);
-			// The search is applied together with its results so the no-match line never describes stale results
-			searchValue = search;
-			// A search that matches apps without a launch link opens their section, so no match stays tucked away
-			if (search && authorizedClients.data.length > 0) showOtherApps = true;
-			if (!search) {
-				hasAnyApps = clients.pagination.totalItems + authorizedClients.pagination.totalItems > 0;
-			}
+			await latestReload(async (signal) => {
+				[clients, authorizedClients] = await Promise.all([
+					oidcService.listOwnAccessibleClients(requestOptions, signal),
+					oidcService.listOwnAuthorizedClients(otherRequestOptions, signal)
+				]);
+				// The search is applied together with its results so the no-match line never describes stale results
+				searchValue = search;
+				// A search that matches apps without a launch link opens their section, so no match stays tucked away
+				if (search && authorizedClients.data.length > 0) showOtherApps = true;
+				if (!search) {
+					hasAnyApps = clients.pagination.totalItems + authorizedClients.pagination.totalItems > 0;
+					hasLaunchableApps = clients.pagination.totalItems > 0;
+				}
+			});
 		} catch (e) {
 			axiosErrorToast(e);
 		}
@@ -183,9 +201,11 @@
 	const slide = () => ({ duration: cssMs('--dur-unfold'), easing: quintOut });
 
 	function togglePin(client: AccessibleOidcClient) {
-		pinnedIds.current = pinnedIds.current.includes(client.id)
-			? pinnedIds.current.filter((id) => id !== client.id)
-			: [...pinnedIds.current, client.id];
+		savePins(
+			pinnedIds.includes(client.id)
+				? pinnedIds.filter((id) => id !== client.id)
+				: [...pinnedIds, client.id]
+		);
 	}
 
 	// Dragging a pinned tile reorders the pins live, and a drag that ends outside the tiles or is cancelled restores the order it started with
@@ -195,7 +215,7 @@
 
 	function onPinDragStart(e: DragEvent, client: AccessibleOidcClient) {
 		draggedId = client.id;
-		idsBeforeDrag = pinnedIds.current;
+		idsBeforeDrag = pinnedIds;
 		e.dataTransfer!.effectAllowed = 'move';
 		e.dataTransfer!.setData('text/uri-list', client.launchURL!);
 		// The browser snapshots the tile for the drag image after this handler, so it only turns into a placeholder from the next frame
@@ -220,13 +240,15 @@
 		if (!target || target === draggedId) return;
 
 		// Moving within the full list keeps the hidden pins of unlisted apps in place
-		const ids = pinnedIds.current.filter((id) => id !== draggedId);
-		ids.splice(pinnedIds.current.indexOf(target), 0, draggedId);
-		pinnedIds.current = ids;
+		const ids = pinnedIds.filter((id) => id !== draggedId);
+		ids.splice(pinnedIds.indexOf(target), 0, draggedId);
+		pinnedIds = ids;
 	}
 
 	function onPinDragEnd(e: DragEvent) {
-		if (e.dataTransfer?.dropEffect === 'none') pinnedIds.current = idsBeforeDrag;
+		// Only a drop saves, since the pins already moved while dragging
+		if (e.dataTransfer?.dropEffect === 'none') pinnedIds = idsBeforeDrag;
+		else if (pinnedIds.join() !== idsBeforeDrag.join()) savePins(pinnedIds, idsBeforeDrag);
 		draggedId = null;
 		placeholderId = null;
 	}
@@ -269,11 +291,40 @@
 	{/if}
 	<AppMenu
 		{client}
-		pinned={pinnedIds.current.includes(client.id)}
+		pinned={pinnedIds.includes(client.id)}
 		onTogglePin={client.launchURL ? () => togglePin(client) : undefined}
 		onRevoke={revoke}
 		class="opacity-0 group-focus-within/app:opacity-100 group-hover/app:opacity-100 data-[state=open]:opacity-100 [@media(hover:none)]:opacity-100"
 	/>
+{/snippet}
+
+{#snippet noMatchesLine()}
+	<p class="text-control text-fg-muted wrap-anywhere">
+		{m.no_apps_match_query({ query: searchValue })}
+		<button
+			class="inline-link focus-visible:outline-ring rounded-xs focus-visible:outline-2 focus-visible:outline-offset-2"
+			onclick={clearSearch}
+		>
+			{m.clear_search()}
+		</button>
+	</p>
+{/snippet}
+
+{#snippet otherAppsList()}
+	<ul aria-label={m.other_apps()} class="grid grid-cols-1 gap-x-3 sm:grid-cols-2 lg:grid-cols-3">
+		{#each otherApps as client (client.id)}
+			<li
+				class="group/app hover:bg-fill-hover relative -mx-2 flex min-h-14 items-center gap-3 rounded-md px-2"
+			>
+				{@render appRow(client)}
+			</li>
+		{/each}
+	</ul>
+	{#if authorizedClients.pagination.currentPage < authorizedClients.pagination.totalPages}
+		<Button variant="ghost" class="-ms-3 mt-3" onclick={loadMoreOtherApps}>
+			{m.show_more_apps()}
+		</Button>
+	{/if}
 {/snippet}
 
 <svelte:head>
@@ -285,7 +336,7 @@
 		<h1 class="font-display text-display-l text-fg max-sm:text-display-m wrap-anywhere">
 			{greeting($userStore?.firstName ?? '')}
 		</h1>
-		{#if hasAnyApps}
+		{#if hasLaunchableApps}
 			<p class="text-body text-fg-muted">{m.where_would_you_like_to_go()}</p>
 		{/if}
 	</div>
@@ -305,7 +356,7 @@
 			</InputGroup.Root>
 			<DropdownMenu.Root>
 				<DropdownMenu.Trigger
-					class={buttonVariants({ variant: 'secondary', size: 'icon', class: 'shrink-0' })}
+					class={cn(buttonVariants({ variant: 'secondary', size: 'icon' }), 'shrink-0')}
 					aria-label={m.sort_by()}
 				>
 					<SortIcon />
@@ -357,7 +408,7 @@
 						rel="noreferrer"
 					>
 						{m.docs()}
-						<ArrowUpRightIcon />
+						<ArrowUpRightIcon class="rtl:-scale-x-100" />
 					</Button>
 				</div>
 			{:else}
@@ -366,6 +417,24 @@
 			{/if}
 		</div>
 	</div>
+{:else if !hasLaunchableApps}
+	{#if $userStore?.isAdmin}
+		<div
+			class="text-control text-fg-muted border-border-strong mt-10 flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-dashed px-4 py-5"
+		>
+			<LinkIcon class="size-5 shrink-0" />
+			<p class="min-w-0 flex-1">{m.no_launch_url_admin_hint()}</p>
+			<a class="inline-link shrink-0" href="/settings/admin/oidc-clients">{m.oidc_clients()}</a>
+		</div>
+	{/if}
+	<section class="mt-10" aria-labelledby="apps-other">
+		<h2 id="apps-other" class="text-heading text-fg">{m.your_apps()}</h2>
+		<p class="text-caption text-fg-muted mb-3">{m.other_apps_description()}</p>
+		{#if noMatches}
+			{@render noMatchesLine()}
+		{/if}
+		{@render otherAppsList()}
+	</section>
 {:else}
 	{#if !searchValue && clients.data.length > 0}
 		<section class="mt-10" aria-labelledby="apps-pinned">
@@ -420,7 +489,7 @@
 							<span class="text-caption text-fg-muted truncate">
 								{client.lastUsedAt
 									? m.app_used_ago({
-											time: formatDistanceToNow(client.lastUsedAt, { addSuffix: true })
+											time: formatRelativeTime(client.lastUsedAt)
 										})
 									: m.not_signed_in_yet()}
 							</span>
@@ -444,15 +513,7 @@
 			<h2 id="apps-all" class="text-heading text-fg mb-3">{m.all_apps()}</h2>
 
 			{#if noMatches}
-				<p class="text-control text-fg-muted wrap-anywhere">
-					{m.no_apps_match_query({ query: searchValue })}
-					<button
-						class="inline-link focus-visible:outline-ring rounded-xs focus-visible:outline-2 focus-visible:outline-offset-2"
-						onclick={clearSearch}
-					>
-						{m.clear_search()}
-					</button>
-				</p>
+				{@render noMatchesLine()}
 			{/if}
 
 			<ul
@@ -471,7 +532,7 @@
 				{/each}
 			</ul>
 			{#if hasMoreApps}
-				<Button variant="ghost" class="mt-3 -ml-3" onclick={loadMoreApps}>
+				<Button variant="ghost" class="-ms-3 mt-3" onclick={loadMoreApps}>
 					{m.show_more_apps()}
 				</Button>
 			{/if}
@@ -483,23 +544,7 @@
 			<AdvancedDisclosure bind:open={showOtherApps} title={m.other_apps()} titleSize="heading">
 				<div>
 					<p class="text-caption text-fg-muted -mt-3 mb-3">{m.other_apps_description()}</p>
-					<ul
-						aria-label={m.other_apps()}
-						class="grid grid-cols-1 gap-x-3 sm:grid-cols-2 lg:grid-cols-3"
-					>
-						{#each otherApps as client (client.id)}
-							<li
-								class="group/app hover:bg-fill-hover relative -mx-2 flex min-h-14 items-center gap-3 rounded-md px-2"
-							>
-								{@render appRow(client)}
-							</li>
-						{/each}
-					</ul>
-					{#if authorizedClients.pagination.currentPage < authorizedClients.pagination.totalPages}
-						<Button variant="ghost" class="mt-3 -ml-3" onclick={loadMoreOtherApps}>
-							{m.show_more_apps()}
-						</Button>
-					{/if}
+					{@render otherAppsList()}
 				</div>
 			</AdvancedDisclosure>
 		</div>

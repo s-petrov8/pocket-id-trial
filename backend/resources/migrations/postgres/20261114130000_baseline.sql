@@ -24,7 +24,8 @@ CREATE TABLE api_permissions (
     key text NOT NULL,
     name text NOT NULL,
     description text,
-    allowed_for_cimd_clients boolean DEFAULT false NOT NULL
+    allowed_for_cimd_clients boolean DEFAULT false NOT NULL,
+    icon text DEFAULT ''::text NOT NULL
 );
 
 CREATE TABLE apis (
@@ -137,7 +138,8 @@ CREATE TABLE oidc_clients (
     refresh_token_duration_minutes bigint DEFAULT 43200 NOT NULL,
     backchannel_logout_url text DEFAULT ''::text NOT NULL,
     claim_mapping_policy_id uuid,
-    disabled boolean DEFAULT false NOT NULL
+    disabled boolean DEFAULT false NOT NULL,
+    device_code_disabled boolean DEFAULT false NOT NULL
 );
 
 CREATE TABLE oidc_clients_allowed_api_permissions (
@@ -164,7 +166,8 @@ CREATE TABLE oidc_custom_scopes (
     created_at timestamp with time zone NOT NULL,
     key text NOT NULL,
     name text NOT NULL,
-    description text NOT NULL
+    description text NOT NULL,
+    icon text DEFAULT ''::text NOT NULL
 );
 
 CREATE TABLE reauthentication_tokens (
@@ -181,7 +184,9 @@ CREATE TABLE scim_service_providers (
     endpoint text NOT NULL,
     token text NOT NULL,
     last_synced_at timestamp with time zone,
-    oidc_client_id text NOT NULL
+    oidc_client_id text NOT NULL,
+    skip_cert_verify boolean DEFAULT false NOT NULL,
+    disabled boolean DEFAULT false NOT NULL
 );
 
 CREATE TABLE storage (
@@ -229,6 +234,14 @@ CREATE TABLE users (
     updated_at timestamp with time zone,
     email_verified boolean DEFAULT false NOT NULL,
     email_verification_deadline timestamp with time zone
+);
+
+CREATE TABLE user_preferences (
+    user_id uuid NOT NULL,
+    sign_in_notifications text DEFAULT 'unrecognizedBrowser'::text NOT NULL,
+    api_key_expiry_emails boolean DEFAULT true NOT NULL,
+    email_login_codes boolean DEFAULT true NOT NULL,
+    pinned_apps jsonb DEFAULT '[]'::jsonb NOT NULL
 );
 
 CREATE TABLE webauthn_credentials (
@@ -352,6 +365,9 @@ ALTER TABLE ONLY users
 ALTER TABLE ONLY users
     ADD CONSTRAINT users_username_key UNIQUE (username);
 
+ALTER TABLE ONLY user_preferences
+    ADD CONSTRAINT user_preferences_pkey PRIMARY KEY (user_id);
+
 ALTER TABLE ONLY webauthn_credentials
     ADD CONSTRAINT webauthn_credentials_credential_id_key UNIQUE (credential_id);
 
@@ -470,6 +486,9 @@ ALTER TABLE ONLY user_groups_users
 
 ALTER TABLE ONLY user_groups_users
     ADD CONSTRAINT user_groups_users_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
+
+ALTER TABLE ONLY user_preferences
+    ADD CONSTRAINT user_preferences_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;
 
 ALTER TABLE ONLY webauthn_credentials
     ADD CONSTRAINT webauthn_credentials_user_id_fkey FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE;

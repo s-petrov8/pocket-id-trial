@@ -14,6 +14,7 @@
 	import { m } from '#lib/paraglide/messages.js';
 	import { getLocale } from '#lib/paraglide/runtime.js';
 	import AppConfigService from '#lib/services/app-config-service.ts';
+	import appConfigStore from '#lib/stores/application-configuration-store.ts';
 	import UserService from '#lib/services/user-service.ts';
 	import type { SignupToken } from '#lib/types/signup-token.type.ts';
 	import { axiosErrorToast } from '#lib/utils/error-util.ts';
@@ -41,7 +42,6 @@
 	let created = $state<SignupToken>();
 	let expandedId = $state<string | null>(null);
 	let isLoading = $state(false);
-	let smtpConfigured = $state(false);
 
 	const DAY = 60 * 60 * 24;
 	const formSchema = z.object({
@@ -72,8 +72,9 @@
 	const formatDay = (date: string | Date) =>
 		new Date(date).toLocaleDateString(getLocale(), { dateStyle: 'medium' });
 
+	// A token without groups of its own gives the default groups, like an open sign-up
 	const groupNames = (token: SignupToken) =>
-		token.userGroups.map((g) => g.friendlyName).join(', ') || m.no_groups();
+		token.userGroups.map((g) => g.friendlyName).join(', ') || m.config_default_groups();
 
 	function statusOf(token: SignupToken) {
 		if (token.usageCount >= token.usageLimit) return { active: false, label: m.used_up() };
@@ -94,14 +95,12 @@
 	}
 
 	// New tokens start with the configured default groups, so they get the same groups as open sign-ups
-	// The link can only be emailed once SMTP is set up
 	async function showCreate() {
 		formStore.reset();
 		view = 'create';
 		try {
 			const config = await appConfigService.list(true);
 			formStore.setValue('userGroupIds', config.signupDefaultUserGroupIDs ?? []);
-			smtpConfigured = !!config.smtpHost;
 		} catch (e) {
 			axiosErrorToast(e);
 		}
@@ -225,13 +224,13 @@
 							{#if open}
 								<div
 									id={`signup-token-${token.id}`}
-									class="transition-motion flex flex-col items-start gap-4 px-4 pt-1 pb-4 duration-(--dur-base) starting:-translate-y-1 starting:opacity-0"
+									class="transition-motion flex flex-col items-start gap-4 px-4 pt-1 pb-4 duration-(--dur-base) starting:[translate:0_-0.25rem] starting:opacity-0"
 								>
 									{@render details(token)}
 									<Button
 										variant="ghost"
 										size="sm"
-										class="-ml-3"
+										class="-ms-3"
 										aria-label={m.delete_signup_token_name({ token: short(token) })}
 										onclick={() => deleteToken(token)}
 									>
@@ -246,7 +245,8 @@
 			</div>
 		{:else if view === 'create'}
 			<form id={formId} onsubmit={preventDefault(onSubmit)} class="flex flex-col gap-6" novalidate>
-				{#if smtpConfigured}
+				<!-- The link can only be emailed while emails are on -->
+				{#if $appConfigStore.smtpEnabled}
 					<FormInput
 						label={m.email()}
 						optional

@@ -22,6 +22,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	datatype "github.com/pocket-id/pocket-id/backend/internal/model/types"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
@@ -43,11 +44,13 @@ const maxRSAKeyBits = 8192
 const missingUserVerificationErrorInfo = "User verification required but flag not set by authenticator"
 
 type Service struct {
-	db           *gorm.DB
-	webAuthn     *gowebauthn.WebAuthn
-	sessions     SessionStore
-	auditLog     AuditLogger
-	fidoMetadata *fidoMetadata
+	db       *gorm.DB
+	webAuthn *gowebauthn.WebAuthn
+	sessions SessionStore
+	auditLog AuditLogger
+
+	displayMetadata     *displayMetadata
+	attestationMetadata *attestationMetadata
 }
 
 func newService(deps Dependencies) (*Service, error) {
@@ -84,16 +87,27 @@ func newService(deps Dependencies) (*Service, error) {
 		return nil, fmt.Errorf("failed to init webauthn object: %w", err)
 	}
 
+	// Replicas read the FIDO blobs the cluster downloaded to the file storage, or the ones an admin placed there while downloads are disabled
+	display := &displayMetadata{db: deps.DB, storage: deps.FileStorage}
+	if deps.DisplayMetadataURL == "" {
+		display.handPlacedPath = handPlacedDisplayMetadataPath
+	}
+	decoder, err := metadata.NewDecoder(metadata.WithIgnoreEntryParsingErrors())
+	if err != nil {
+		return nil, fmt.Errorf("failed to init FIDO metadata decoder: %w", err)
+	}
+	attestation := &attestationMetadata{db: deps.DB, storage: deps.FileStorage, decoder: decoder}
+	if deps.AttestationMetadataURL == "" {
+		attestation.handPlacedPath = attestationMetadataPath
+	}
+
 	return &Service{
-		db:       deps.DB,
-		webAuthn: wa,
-		sessions: deps.Sessions,
-		auditLog: deps.AuditLog,
-		fidoMetadata: &fidoMetadata{
-			httpClient: deps.HTTPClient,
-			url:        deps.FidoMetadataURL,
-			path:       fidoMetadataPath,
-		},
+		db:                  deps.DB,
+		webAuthn:            wa,
+		sessions:            deps.Sessions,
+		auditLog:            deps.AuditLog,
+		displayMetadata:     display,
+		attestationMetadata: attestation,
 	}, nil
 }
 
@@ -120,13 +134,13 @@ func (s *Service) BeginRegistration(ctx context.Context, dbConfig *appconfig.App
 	}
 
 	// Ask for an attestation only when it will be verified, because browsers prompt before sending one
-	// The FIDO metadata loads while the user completes the ceremony, so a download doesn't delay finishing the registration
+	// The FIDO metadata loads while the user completes the ceremony, and if the cluster has none yet, that also starts its download
 	var conveyance protocol.ConveyancePreference
 	if _, required := requiredAttestation(dbConfig); required {
 		conveyance = protocol.PreferDirectAttestation
-		go func() {
-			_, _ = s.fidoMetadata.get()
-		}()
+		background.Go(func() {
+			_, _ = s.attestationMetadata.provider(context.WithoutCancel(ctx))
+		})
 	}
 
 	options, session, err := s.webAuthn.BeginRegistration(
@@ -177,12 +191,12 @@ func (s *Service) BeginRegistration(ctx context.Context, dbConfig *appconfig.App
 }
 
 func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.AppConfigModel, sessionID string, principal authz.Principal, credentialCreationData *protocol.ParsedCredentialCreationData, ipAddress, userAgent string) (WebauthnCredential, error) {
-	// Load the FIDO metadata before the transaction starts, because the first load downloads it
+	// Load the FIDO metadata before the transaction starts, because the first load reads it from the file storage
 	minCertification, attestationRequired := requiredAttestation(dbConfig)
 	var metadataProvider metadata.Provider
 	if attestationRequired {
 		var err error
-		metadataProvider, err = s.fidoMetadata.get()
+		metadataProvider, err = s.attestationMetadata.provider(ctx)
 		if err != nil {
 			return WebauthnCredential{}, apperror.AttestationUnavailable(err)
 		}
@@ -248,9 +262,15 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		}
 	}
 
-	// Determine passkey name using AAGUID and User-Agent
-	passkeyName := s.determinePasskeyName(credential.Authenticator.AAGUID)
-	aaguid := formatAAGUID(credential.Authenticator.AAGUID)
+	// Name the passkey after its authenticator model, which is unknown right after the startup or for a model the display metadata doesn't list
+	aaguid, err := uuid.FromBytes(credential.Authenticator.AAGUID)
+	if err != nil {
+		return WebauthnCredential{}, apperror.InvalidWebAuthnResponse(err)
+	}
+	passkeyName := "New Passkey"
+	if name := s.displayMetadata.lookup(aaguid.String()).name; name != "" {
+		passkeyName = name + " Passkey"
+	}
 
 	credentialToStore := WebauthnCredential{
 		Name:            passkeyName,
@@ -261,7 +281,7 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		UserID:          user.ID,
 		BackupEligible:  credential.Flags.BackupEligible,
 		BackupState:     credential.Flags.BackupState,
-		AAGUID:          aaguid,
+		AAGUID:          aaguid.String(),
 		// The attestation was verified above whenever it is required
 		AttestationVerified: attestationRequired,
 	}
@@ -281,31 +301,32 @@ func (s *Service) VerifyRegistration(ctx context.Context, dbConfig *appconfig.Ap
 		return WebauthnCredential{}, fmt.Errorf("failed to commit transaction: %w", err)
 	}
 
+	s.describe(&credentialToStore)
 	return credentialToStore, nil
 }
 
+// describe fills in what the display metadata knows about the credential's authenticator
+// The name is only set if the attestation was verified, because the AAGUID of an unverified passkey is only a claim
+func (s *Service) describe(credential *WebauthnCredential) {
+	entry := s.displayMetadata.lookup(credential.AAGUID)
+	credential.HasIcon = entry.iconLight.length != 0
+	if credential.AttestationVerified {
+		credential.VerifiedAuthenticatorName = entry.name
+	}
+}
+
 // requireSudoToEnroll makes the browser session of an admin prove an existing passkey before another one is added, since a passkey holds all of the admin's access and outlives the session
-// An admin without a passkey has none to prove, which is how the first one is enrolled after the setup
+// Having no passkey left is no exemption, because a session without sudo may remove them all
 func requireSudoToEnroll(principal authz.Principal, user *passkeyUser) error {
-	if !user.IsAdmin || len(user.credentials) == 0 {
+	if !user.IsAdmin {
 		return nil
 	}
 
-	// An admin who lost their passkeys signs in with a login code to enrol a new one, which that sign-in allows for a short while
+	// A sign-in without a passkey, such as the setup or a login code, lets an admin enrol one for a short while
 	if principal.AuthenticationMethod != authenticationMethodPhishingResistant && time.Since(principal.AuthenticationTime) < enrollmentWindow {
 		return nil
 	}
 	return principal.RequireSudo()
-}
-
-func (s *Service) determinePasskeyName(aaguid []byte) string {
-	// First try to identify by AAGUID using a combination of builtin + MDS
-	authenticatorName := getAuthenticatorName(formatAAGUID(aaguid))
-	if authenticatorName != "" {
-		return authenticatorName + " Passkey"
-	}
-
-	return "New Passkey" // Default fallback
 }
 
 func (s *Service) BeginLogin(ctx context.Context, dbConfig *appconfig.AppConfigModel) (*PublicKeyCredentialRequestOptions, error) {
@@ -393,7 +414,7 @@ func (s *Service) VerifyLogin(ctx context.Context, dbConfig *appconfig.AppConfig
 	}
 
 	// Prepare browser recognition and the notification within the login transaction
-	signIn := s.auditLog.CreateSignIn(ctx, auditlogs.EventSignIn, ipAddress, userAgent, user.ID, browserToken, tx, dbConfig.EmailLoginNotificationMode)
+	signIn := s.auditLog.CreateSignIn(ctx, auditlogs.EventSignIn, ipAddress, userAgent, user.ID, browserToken, tx)
 	if !signIn.Created {
 		return model.User{}, model.LoginTokens{}, errors.New("failed to create sign-in audit log")
 	}
@@ -422,6 +443,10 @@ func (s *Service) ListCredentials(ctx context.Context, userID string) ([]Webauth
 		Error
 	if err != nil {
 		return nil, err
+	}
+
+	for i := range credentials {
+		s.describe(&credentials[i])
 	}
 	return credentials, nil
 }
@@ -456,39 +481,22 @@ func (s *Service) DeleteCredential(ctx context.Context, userID string, credentia
 }
 
 func (s *Service) UpdateCredential(ctx context.Context, userID, credentialID, name string) (WebauthnCredential, error) {
-	tx := s.db.Begin()
-	defer func() {
-		tx.Rollback()
-	}()
-
+	// Rename the passkey in one statement, so one that is removed in the meantime stays removed
 	var credential WebauthnCredential
-	err := tx.
+	result := s.db.
 		WithContext(ctx).
+		Model(&credential).
+		Clauses(clause.Returning{}).
 		Where("id = ? AND user_id = ?", credentialID, userID).
-		First(&credential).
-		Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+		Update("name", name)
+	if result.Error != nil {
+		return WebauthnCredential{}, result.Error
+	}
+	if result.RowsAffected == 0 {
 		return WebauthnCredential{}, apperror.NotFound("Passkey")
 	}
-	if err != nil {
-		return credential, err
-	}
 
-	credential.Name = name
-
-	err = tx.
-		WithContext(ctx).
-		Save(&credential).
-		Error
-	if err != nil {
-		return credential, err
-	}
-
-	err = tx.Commit().Error
-	if err != nil {
-		return credential, err
-	}
-
+	s.describe(&credential)
 	return credential, nil
 }
 
@@ -518,90 +526,6 @@ func authenticatorAttachment(dbConfig *appconfig.AppConfigModel) protocol.Authen
 
 func allowsSyncedPasskeys(dbConfig *appconfig.AppConfigModel) bool {
 	return dbConfig.WebauthnAllowSyncedPasskeys.IsTrue()
-}
-
-// minCertifications maps the attestation setting to the minimum FIDO certification, where an empty status accepts any verified authenticator
-var minCertifications = map[string]metadata.AuthenticatorStatus{
-	"verified": "",
-	"l1":       metadata.FidoCertifiedL1,
-	"l2":       metadata.FidoCertifiedL2,
-	"l3":       metadata.FidoCertifiedL3,
-}
-
-// certificationRanks orders the FIDO certification levels, where the phased-out FIDO_CERTIFIED counts as level 1
-var certificationRanks = map[metadata.AuthenticatorStatus]int{
-	metadata.FidoCertified:       1,
-	metadata.FidoCertifiedL1:     1,
-	metadata.FidoCertifiedL1plus: 2,
-	metadata.FidoCertifiedL2:     3,
-	metadata.FidoCertifiedL2plus: 4,
-	metadata.FidoCertifiedL3:     5,
-	metadata.FidoCertifiedL3plus: 6,
-}
-
-// trustedAttestationTypes are the attestation types whose certificate proves the authenticator model, unlike self attestation which any key can produce
-var trustedAttestationTypes = []string{
-	string(metadata.BasicFull),
-	string(metadata.AttCA),
-	string(metadata.AnonCA),
-}
-
-// hardwareRootedFormats are the attestation formats that go-webauthn always chains to the vendor's hardware roots, Google's for Android and Apple's for Apple devices
-var hardwareRootedFormats = []string{
-	string(protocol.AttestationFormatAndroidKey),
-	string(protocol.AttestationFormatApple),
-}
-
-func requiredAttestation(dbConfig *appconfig.AppConfigModel) (minCertification metadata.AuthenticatorStatus, required bool) {
-	minCertification, required = minCertifications[dbConfig.WebauthnAttestation.String()]
-	return minCertification, required
-}
-
-// verifyAttestation proves the authenticator's make and model through the FIDO Metadata Service and checks its certification level
-// Android and Apple devices that the Metadata Service doesn't list are accepted on their hardware attestation alone while no certification level is required
-func (s *Service) verifyAttestation(ctx context.Context, provider metadata.Provider, credential *gowebauthn.Credential, minCertification metadata.AuthenticatorStatus) error {
-	// Synced passkeys send no attestation at all, so they end up here too
-	if !slices.Contains(trustedAttestationTypes, credential.AttestationType) {
-		return apperror.PasskeyAttestationRequired()
-	}
-
-	// Look up the authenticator model, which the Metadata Service lists with its trusted roots and certification history
-	aaguid, err := uuid.FromBytes(credential.Authenticator.AAGUID)
-	if err != nil {
-		return apperror.AuthenticatorNotCertified(err)
-	}
-	entry, err := provider.GetEntry(ctx, aaguid)
-	if err != nil {
-		return apperror.AuthenticatorNotCertified(err)
-	}
-
-	// The attestation of an unlisted Android or Apple device was already chained to its vendor's hardware roots when the credential was created
-	// That proves a genuine device but no certified model, so it can't meet a certification level
-	if entry == nil && minCertification == "" && slices.Contains(hardwareRootedFormats, credential.AttestationFormat) {
-		return nil
-	}
-
-	// Verify the attestation certificate against the roots FIDO publishes for this AAGUID, which also rejects models with a revoked or compromised status
-	err = credential.Verify(provider, s.webAuthn.Config.Attestation, s.webAuthn.Config.Signature)
-	if err != nil {
-		// go-webauthn leaves the message empty for some metadata failures, such as an untrusted chain, and keeps the reason in DevInfo
-		var protocolError *protocol.Error
-		if errors.As(err, &protocolError) {
-			err = fmt.Errorf("%w: %s", err, protocolError.DevInfo)
-		}
-		return apperror.AuthenticatorNotCertified(err)
-	}
-	if minCertification == "" {
-		return nil
-	}
-
-	// Compare the highest certification in effect today with the required one, because FIDO lists earlier levels and announces upcoming ones in the same history
-	for _, report := range metadata.EffectiveStatusReports(entry.StatusReports, time.Now()) {
-		if certificationRanks[report.Status] >= certificationRanks[minCertification] {
-			return nil
-		}
-	}
-	return apperror.AuthenticatorNotCertified(nil)
 }
 
 func validateCredentialPolicy(dbConfig *appconfig.AppConfigModel, credential *gowebauthn.Credential) error {

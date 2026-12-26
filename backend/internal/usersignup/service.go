@@ -15,6 +15,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/appconfig"
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 	"github.com/pocket-id/pocket-id/backend/internal/emailverification"
@@ -60,6 +61,10 @@ func newService(deps Dependencies, actorService *actor.Service) *Service {
 func (s *Service) SignUp(ctx context.Context, config *appconfig.AppConfigModel, signupData signUpDto, ipAddress, userAgent string) (model.User, string, error) {
 	tokenProvided := signupData.Token != ""
 
+	// Disabled sign-ups also close the signup links that are still valid, since admins turn them off to stop new accounts
+	if config.AllowUserSignups.String() == "disabled" {
+		return model.User{}, "", apperror.SignupDisabled()
+	}
 	if config.AllowUserSignups.String() != "open" && !tokenProvided {
 		return model.User{}, "", apperror.OpenSignupDisabled()
 	}
@@ -353,7 +358,12 @@ func (s *Service) listSignupTokenStates(ctx context.Context) ([]signupTokenEntry
 	return entries, nil
 }
 
-func (s *Service) CreateSignupToken(ctx context.Context, ttl time.Duration, usageLimit int, userGroupIDs []string, sentTo string) (SignupToken, error) {
+func (s *Service) CreateSignupToken(ctx context.Context, config *appconfig.AppConfigModel, ttl time.Duration, usageLimit int, userGroupIDs []string, sentTo string) (SignupToken, error) {
+	// A link created while sign-ups are disabled could not be used
+	if config.AllowUserSignups.String() == "disabled" {
+		return SignupToken{}, apperror.SignupDisabled()
+	}
+
 	// Load the referenced user groups to validate them and to include them in the response
 	var userGroups []model.UserGroup
 	if len(userGroupIDs) > 0 {
@@ -403,7 +413,7 @@ func (s *Service) CreateSignupToken(ctx context.Context, ttl time.Duration, usag
 // SendSignupInvitation emails the signup link of a token to the given address
 // It sends in the background like an admin-sent login code, so a failure is only logged
 func (s *Service) SendSignupInvitation(ctx context.Context, dbConfig *appconfig.AppConfigModel, signupToken SignupToken, recipientEmail string, ttl time.Duration) {
-	go func() {
+	background.Go(func() {
 		// Keep the request's tracing info but not its cancellation, which would stop the delivery when the request ends
 		innerCtx := context.WithoutCancel(ctx)
 
@@ -412,7 +422,7 @@ func (s *Service) SendSignupInvitation(ctx context.Context, dbConfig *appconfig.
 		if err != nil {
 			slog.ErrorContext(innerCtx, "Failed to send signup invitation email", slog.Any("error", err), slog.String("address", recipientEmail))
 		}
-	}()
+	})
 }
 
 // loadUserGroupsByID loads every user group referenced by the given tokens, keyed by ID.

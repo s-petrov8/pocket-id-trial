@@ -16,6 +16,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/common"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
@@ -57,8 +58,9 @@ func newService(deps Dependencies, actorService *actor.Service) *Service {
 }
 
 func (s *Service) RequestOneTimeAccessEmailAsAdmin(ctx context.Context, dbConfig *appconfig.AppConfigModel, userID string, ttl time.Duration, origin auditlogs.Origin) error {
-	if !dbConfig.EmailOneTimeAccessAsAdminEnabled.IsTrue() {
-		return apperror.OneTimeAccessDisabled()
+	// The email goes out in the background, so turned-off emails would otherwise look like a sent code
+	if !dbConfig.SmtpEnabled.IsTrue() {
+		return apperror.EmailDisabled()
 	}
 
 	return s.requestOneTimeAccessEmailInternal(ctx, userID, "", ttl, nil, dbConfig, origin, true)
@@ -74,21 +76,41 @@ func (s *Service) RequestOneTimeAccessEmailAsUnauthenticatedUser(ctx context.Con
 		return "", err
 	}
 
-	// The work for a registered email runs in the background, so neither the response time nor its outcome reveals whether the email is registered
-	go func() {
+	// The work for a registered email runs in the background, so neither the response time nor its outcome reveals whether the email is registered or takes login codes
+	background.Go(func() {
 		innerCtx := context.WithoutCancel(ctx)
-
-		var userID string
-		innerErr := s.db.WithContext(innerCtx).Model(&model.User{}).Select("id").Where("email = ?", email).First(&userID).Error
-		if innerErr == nil {
-			innerErr = s.requestOneTimeAccessEmailInternal(innerCtx, userID, redirectPath, 15*time.Minute, &deviceToken, dbConfig, origin, false)
-		}
+		innerErr := s.sendRequestedLoginCode(innerCtx, dbConfig, email, redirectPath, deviceToken, origin)
 		if innerErr != nil && !errors.Is(innerErr, gorm.ErrRecordNotFound) {
-			slog.ErrorContext(innerCtx, "Failed to create the requested one-time access token", slog.Any("error", innerErr))
+			slog.ErrorContext(innerCtx, "Failed to handle the requested one-time access token", slog.Any("error", innerErr))
 		}
-	}()
+	})
 
 	return deviceToken, nil
+}
+
+func (s *Service) sendRequestedLoginCode(ctx context.Context, dbConfig *appconfig.AppConfigModel, email, redirectPath, deviceToken string, origin auditlogs.Origin) error {
+	// An unknown address gets nothing
+	var recipient struct {
+		ID              string
+		EmailLoginCodes bool
+	}
+	err := s.db.WithContext(ctx).Model(&model.User{}).Select("users.id, user_preferences.email_login_codes").
+		Joins("JOIN user_preferences ON user_preferences.user_id = users.id").
+		Where("users.email = ?", email).
+		First(&recipient).Error
+	if err != nil {
+		return err
+	}
+	if recipient.EmailLoginCodes {
+		return s.requestOneTimeAccessEmailInternal(ctx, recipient.ID, redirectPath, 15*time.Minute, &deviceToken, dbConfig, origin, false)
+	}
+
+	// A user who turned off login codes gets no code, but learns that someone asked for one and how to turn them back on
+	user, err := s.userProvider.GetUser(ctx, recipient.ID)
+	if err != nil {
+		return err
+	}
+	return s.emailSender.SendLoginCodesOff(ctx, dbConfig, user.FullName(), *user.Email, user.Locale)
 }
 
 // byAdmin marks a code an admin requests for the user, as opposed to one the user requests for themselves
@@ -117,7 +139,7 @@ func (s *Service) requestOneTimeAccessEmailInternal(ctx context.Context, userID,
 	}
 	s.auditLog.Record(ctx, auditlogs.EventLoginCodeCreated, origin, user.ID, auditlogs.Data{"delivery": "email"}, nil)
 
-	go func() {
+	background.Go(func() {
 		// This runs in background, so use a context without cancellation (or it would be stopped when the request ends)
 		// We still want to have a context derived from the request's to carry over tracing info
 		innerCtx := context.WithoutCancel(ctx)
@@ -146,7 +168,7 @@ func (s *Service) requestOneTimeAccessEmailInternal(ctx context.Context, userID,
 			slog.ErrorContext(innerCtx, "Failed to send one-time access token email", slog.Any("error", innerErr), slog.String("address", *user.Email))
 			return
 		}
-	}()
+	})
 
 	return nil
 }
@@ -242,7 +264,7 @@ func (s *Service) completeTokenExchange(ctx context.Context, dbConfig *appconfig
 
 	// Recognize the receiving browser after the login code has been consumed and the user validated
 	// The entry comes before the session, so a sign-in that can't be recorded leaves no session behind
-	signIn := s.auditLog.CreateSignIn(ctx, auditlogs.EventOneTimeAccessTokenSignIn, ipAddress, userAgent, user.ID, browserToken, s.db, dbConfig.EmailLoginNotificationMode)
+	signIn := s.auditLog.CreateSignIn(ctx, auditlogs.EventOneTimeAccessTokenSignIn, ipAddress, userAgent, user.ID, browserToken, s.db)
 	if !signIn.Created {
 		return model.User{}, model.LoginTokens{}, errors.New("failed to create login code sign-in audit log")
 	}

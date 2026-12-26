@@ -124,6 +124,15 @@ func (m *Module) SendOneTimeAccessEmail(ctx context.Context, dbConfig *appconfig
 	})
 }
 
+// SendLoginCodesOff tells a user who turned off login codes by email that someone asked for one
+func (m *Module) SendLoginCodesOff(ctx context.Context, dbConfig *appconfig.AppConfigModel, userFullName, userEmail string, userLocale *string) error {
+	return send(ctx, m, dbConfig, address{
+		name:   userFullName,
+		email:  userEmail,
+		locale: userLocale,
+	}, loginCodesOffTemplate, nil)
+}
+
 // SendSignupInvitation sends in the language of the admin who invites, as the recipient has no account to take a language from
 func (m *Module) SendSignupInvitation(ctx context.Context, dbConfig *appconfig.AppConfigModel, recipientEmail, signupLink string, expiration time.Duration) error {
 	return send(ctx, m, dbConfig, address{
@@ -163,6 +172,10 @@ func (m *Module) SendAPIKeyExpiringSoon(ctx context.Context, dbConfig *appconfig
 }
 
 func send[V any](ctx context.Context, module *Module, dbConfig *appconfig.AppConfigModel, recipient address, tmpl template[V], data *V) error {
+	if !dbConfig.SmtpEnabled.IsTrue() {
+		return apperror.EmailDisabled()
+	}
+
 	// Write in the recipient's language, else in that of the user whose request caused the email, such as the admin who sent a login code, else in the base language
 	locale := recipient.locale
 	if actorID := authz.PrincipalFromContext(ctx).UserID; locale == nil && actorID != "" {
@@ -206,9 +219,9 @@ func send[V any](ctx context.Context, module *Module, dbConfig *appconfig.AppCon
 
 	// Send text and HTML together so clients can select the format they support
 	err = emailerService.SendEmail(ctx, emailer.EmailAddress{
-		Name:    recipient.name,
+		Name:    singleLine(recipient.name),
 		Address: recipient.email,
-	}, subject, emailer.SendEmailMessage{
+	}, singleLine(subject), emailer.SendEmailMessage{
 		Text: text,
 		HTML: html,
 	})
@@ -217,6 +230,11 @@ func send[V any](ctx context.Context, module *Module, dbConfig *appconfig.AppCon
 	}
 
 	return nil
+}
+
+// singleLine takes the line breaks out of a header value, because the emailer refuses a message that has one in a header
+func singleLine(value string) string {
+	return strings.Join(strings.Fields(value), " ")
 }
 
 func (m *Module) getEmailer(ctx context.Context, dbConfig *appconfig.AppConfigModel) (emailer.Emailer, error) {
@@ -270,7 +288,7 @@ func smtpConnString(dbConfig *appconfig.AppConfigModel) (string, error) {
 
 	query := url.Values{}
 	query.Set("fromAddress", dbConfig.SmtpFrom.String())
-	query.Set("fromName", dbConfig.AppName.String())
+	query.Set("fromName", singleLine(dbConfig.AppName.String()))
 	query.Set("tls", tlsMode)
 	if dbConfig.SmtpSkipCertVerify.IsTrue() {
 		query.Set("insecureSkipVerify", "true")

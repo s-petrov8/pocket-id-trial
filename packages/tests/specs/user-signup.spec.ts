@@ -69,8 +69,9 @@ test.describe('Signup Token Creation', () => {
 	});
 
 	test('Send signup link by email', async ({ page }) => {
-		// The link is sent in the background, so SMTP only has to look configured for the form to offer it
+		// The link is sent in the background, so emails only have to be on for the form to offer it
 		await setAppConfigValues(page.request, {
+			smtpEnabled: 'true',
 			smtpHost: 'smtp.example.com',
 			smtpPort: '25',
 			smtpFrom: 'noreply@example.com'
@@ -174,7 +175,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByRole('heading', { name: 'Sign-ups are closed' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Sign-ups closed' })).toBeVisible();
 		});
 
 		test('Signup with token - success flow', async ({ page }) => {
@@ -214,7 +215,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByRole('heading', { name: 'Sign-ups are invite-only' })).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Invite only' })).toBeVisible();
 		});
 
 		test('Open signup - success flow', async ({ page }) => {
@@ -222,7 +223,7 @@ test.describe('User Signup', () => {
 
 			await page.goto('/signup');
 
-			await expect(page.getByText('You’ll add a passkey next.')).toBeVisible();
+			await expect(page.getByRole('heading', { name: 'Sign up' })).toBeVisible();
 
 			await page.getByLabel('First name').fill('Jane');
 			await page.getByLabel('Last name').fill('Smith');
@@ -350,6 +351,7 @@ test.describe('User Signup', () => {
 			// Required verification needs an SMTP server, but nothing listens on it, so the email sent at signup just fails
 			await setAppConfigValues(page.request, {
 				emailVerification: 'required',
+				smtpEnabled: 'true',
 				smtpHost: 'localhost',
 				smtpFrom: 'pocket-id@test.com'
 			});

@@ -3,6 +3,7 @@ package onetimeaccess
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/auditlogs"
 	"github.com/pocket-id/pocket-id/backend/internal/authz"
+	"github.com/pocket-id/pocket-id/backend/internal/background"
 	"github.com/pocket-id/pocket-id/backend/internal/model"
 	"github.com/pocket-id/pocket-id/backend/internal/utils"
 	testutils "github.com/pocket-id/pocket-id/backend/internal/utils/testing"
@@ -57,10 +59,26 @@ func (f fakeUserProvider) GetUser(ctx context.Context, userID string) (model.Use
 	return user, err
 }
 
-type fakeEmailSender struct{}
+// fakeEmailSender records each email as its kind and recipient, and is safe to call from the background work that sends them
+type fakeEmailSender struct {
+	mu   sync.Mutex
+	sent []string
+}
 
-func (fakeEmailSender) SendOneTimeAccessEmail(_ context.Context, _ *appconfig.AppConfigModel, _, _ string, _ *string, _, _, _ string, _ time.Duration) error {
+func (f *fakeEmailSender) SendOneTimeAccessEmail(_ context.Context, _ *appconfig.AppConfigModel, _, userEmail string, _ *string, _, _, _ string, _ time.Duration) error {
+	f.record("code to " + userEmail)
 	return nil
+}
+
+func (f *fakeEmailSender) SendLoginCodesOff(_ context.Context, _ *appconfig.AppConfigModel, _, userEmail string, _ *string) error {
+	f.record("codes off to " + userEmail)
+	return nil
+}
+
+func (f *fakeEmailSender) record(email string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, email)
 }
 
 // newServiceForTest sets up a Service backed by an in-memory test actor host, and returns it together with the host and the audit logger it records into
@@ -79,7 +97,7 @@ func newServiceForTest(t *testing.T, db *gorm.DB) (*Service, *local.Host, *fakeA
 			Sessions:     &fakeSessionCreator{},
 			AuditLog:     auditLog,
 			UserProvider: fakeUserProvider{db: db},
-			EmailSender:  fakeEmailSender{},
+			EmailSender:  &fakeEmailSender{},
 		}, h.Service())
 	})
 	require.NotNil(t, svc)
@@ -102,7 +120,7 @@ func TestRequestOneTimeAccessEmailDoesNotWaitForRegisteredUser(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	svc.userProvider = blockingUserProvider{release: release}
-	require.NoError(t, db.Create(&model.User{Username: "registered", Email: new("registered@example.com")}).Error)
+	testutils.CreateUser(t, db, &model.User{Username: "registered", Email: new("registered@example.com")})
 
 	dbConfig := appconfig.NewTestConfig(nil)
 	dbConfig.EmailOneTimeAccessAsUnauthenticatedEnabled = "true"
@@ -152,7 +170,6 @@ func TestExchangeTokenSuccess(t *testing.T) {
 	require.NoError(t, err)
 
 	dbConfig := appconfig.NewTestConfig(nil)
-	dbConfig.EmailLoginNotificationMode = appconfig.LoginNotificationBrowserRecognition
 	exchangedUser, accessToken, err := svc.ExchangeToken(t.Context(), dbConfig, token, "", "1.2.3.4", "test-agent", "", true)
 	require.NoError(t, err)
 	require.Equal(t, user.ID, exchangedUser.ID)
@@ -295,10 +312,10 @@ func TestExchangeTokenRejectsDisabledUser(t *testing.T) {
 	require.Empty(t, auditLog.notifications)
 }
 
-func (f *fakeAuditLogger) CreateSignIn(ctx context.Context, event auditlogs.Event, ipAddress, userAgent, userID, browserToken string, tx *gorm.DB, mode appconfig.AppConfigValue) auditlogs.SignInResult {
+func (f *fakeAuditLogger) CreateSignIn(ctx context.Context, event auditlogs.Event, ipAddress, userAgent, userID, browserToken string, tx *gorm.DB) auditlogs.SignInResult {
 	entry, created := f.Create(ctx, event, ipAddress, userAgent, userID, auditlogs.Data{}, tx)
 	entry.Event = event
-	return auditlogs.SignInResult{AuditLog: entry, Created: created, Notify: mode != appconfig.LoginNotificationDisabled, KnownBrowserToken: "recognized-browser"}
+	return auditlogs.SignInResult{AuditLog: entry, Created: created, Notify: true, KnownBrowserToken: "recognized-browser"}
 }
 
 func (f *fakeAuditLogger) SendSignInNotification(_ context.Context, result auditlogs.SignInResult) {
@@ -314,7 +331,7 @@ func TestLoginCodesForAdminsRequireAdminAccess(t *testing.T) {
 	require.NoError(t, db.Create(&member).Error)
 	loginCodes := auditlogs.Origin{Principal: authz.Principal{Scopes: authz.NewScopeSet(authz.UsersLoginCodes)}}
 	dbConfig := appconfig.NewTestConfig(nil)
-	dbConfig.EmailOneTimeAccessAsAdminEnabled = "true"
+	dbConfig.SmtpEnabled = "true"
 
 	// Neither a link nor an emailed code may be created for an admin
 	_, err := svc.CreateToken(t.Context(), admin.ID, time.Minute, loginCodes)
@@ -348,4 +365,25 @@ func TestLoginCodesForAdminsRequireSudoModeFromSessions(t *testing.T) {
 	session.Principal.SudoUntil = time.Now().Add(time.Minute)
 	_, err = svc.CreateToken(t.Context(), admin.ID, time.Minute, session)
 	require.NoError(t, err)
+}
+
+func TestRequestOneTimeAccessEmailTellsUserWhoTurnedOffEmailCodes(t *testing.T) {
+	db := testutils.NewDatabaseForTest(t)
+	svc, _, auditLog := newServiceForTest(t, db)
+	testutils.CreateUser(t, db, &model.User{Username: "allowed", Email: new("allowed@example.com")})
+	passkeysOnly := model.User{Username: "passkeys-only", Email: new("passkeys-only@example.com")}
+	require.NoError(t, db.Create(&passkeysOnly).Error)
+	require.NoError(t, db.Create(&model.UserPreference{UserID: passkeysOnly.ID, SignInNotifications: model.SignInNotificationsUnrecognizedBrowser, APIKeyExpiryEmails: true}).Error)
+
+	dbConfig := appconfig.NewTestConfig(nil)
+	dbConfig.EmailOneTimeAccessAsUnauthenticatedEnabled = "true"
+	for _, email := range []string{"allowed@example.com", "passkeys-only@example.com"} {
+		_, err := svc.RequestOneTimeAccessEmailAsUnauthenticatedUser(t.Context(), dbConfig, email, "", auditlogs.Origin{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, background.Wait(t.Context()))
+
+	// Only the user who still allows email login codes gets one, and the other learns that someone asked
+	require.Equal(t, []auditlogs.Event{auditlogs.EventLoginCodeCreated}, auditLog.events)
+	require.ElementsMatch(t, []string{"code to allowed@example.com", "codes off to passkeys-only@example.com"}, svc.emailSender.(*fakeEmailSender).sent)
 }

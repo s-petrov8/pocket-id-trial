@@ -8,9 +8,11 @@ import (
 type ServiceProvider struct {
 	model.Base
 
-	Endpoint     string `sortable:"true"`
-	Token        datatype.EncryptedString
-	LastSyncedAt *datatype.DateTime `sortable:"true"`
+	Endpoint       string `sortable:"true"`
+	Token          datatype.EncryptedString
+	SkipCertVerify bool
+	Disabled       bool
+	LastSyncedAt   *datatype.DateTime `sortable:"true"`
 
 	OidcClientID string
 	OidcClient   model.OidcClient `gorm:"foreignKey:OidcClientID;references:ID;"`

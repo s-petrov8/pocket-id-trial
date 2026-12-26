@@ -19,6 +19,13 @@ export type User = {
 	emailVerificationDeadline?: string;
 };
 
+export type UserPreferences = {
+	signInNotifications: 'disabled' | 'always' | 'unrecognizedBrowser';
+	apiKeyExpiryEmails: boolean;
+	emailLoginCodes: boolean;
+	pinnedApps: string[];
+};
+
 export type EmailChange = {
 	email: string;
 	expiresAt: string;

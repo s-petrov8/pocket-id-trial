@@ -4,16 +4,15 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/italypaleale/francis/actor"
 
+	"github.com/pocket-id/pocket-id/backend/internal/apperror"
 	"github.com/pocket-id/pocket-id/backend/internal/dto"
 )
 
 type handler struct {
 	service *Service
-}
-
-func newHandler(service *Service) *handler {
-	return &handler{service: service}
+	actors  *actor.Service
 }
 
 func (h *handler) getServiceProviderByClient(c *gin.Context) (ScimServiceProviderDTO, error) {
@@ -26,8 +25,17 @@ func (h *handler) getServiceProviderByClient(c *gin.Context) (ScimServiceProvide
 }
 
 func (h *handler) syncServiceProvider(c *gin.Context) error {
-	// The sync runs inline rather than through the actor so the response reports whether it succeeded
-	err := h.service.SyncServiceProvider(c.Request.Context(), c.Param("id"))
+	// Look up the provider here, since an actor on another replica returns its errors without their type
+	provider, err := h.service.GetServiceProvider(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		return err
+	}
+	if provider.Disabled {
+		return apperror.ScimProviderDisabled()
+	}
+
+	// The sync runs in the actor's turn, which waits for a scheduled sync that is already running
+	_, err = h.actors.Invoke(c.Request.Context(), ActorType, actor.SingletonActorID, methodSyncProvider, c.Param("id"))
 	if err != nil {
 		return err
 	}

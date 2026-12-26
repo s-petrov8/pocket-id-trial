@@ -179,6 +179,7 @@ func (s *Service) RenewApiKey(ctx context.Context, userID, apiKeyID string, expi
 	err := tx.
 		WithContext(ctx).
 		Model(&ApiKey{}).
+		Clauses(clause.Locking{Strength: "UPDATE"}).
 		Where("id = ? AND user_id = ?", apiKeyID, userID).
 		First(&apiKey).
 		Error
@@ -299,7 +300,8 @@ func (s *Service) ListExpiringApiKeys(ctx context.Context, daysAhead int) ([]Api
 	err := s.db.
 		WithContext(ctx).
 		Preload("User").
-		Where("expires_at > ? AND expires_at <= ? AND expiration_email_sent = ?", datatype.DateTime(now), datatype.DateTime(cutoff), false).
+		Joins("JOIN user_preferences ON user_preferences.user_id = api_keys.user_id").
+		Where("expires_at > ? AND expires_at <= ? AND expiration_email_sent = ? AND user_preferences.api_key_expiry_emails = ?", datatype.DateTime(now), datatype.DateTime(cutoff), false, true).
 		Find(&keys).
 		Error
 	if err != nil {

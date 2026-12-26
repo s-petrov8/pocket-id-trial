@@ -57,6 +57,7 @@ const (
 	CodeLdapDisabled                      Code = "ldap_disabled"
 	CodeLdapUserUpdate                    Code = "ldap_user_update"
 	CodeLdapUserGroupUpdate               Code = "ldap_user_group_update"
+	CodeScimProviderDisabled              Code = "scim_provider_disabled"
 	CodeBuiltInClaimMappingPolicyReadOnly Code = "built_in_claim_mapping_policy_read_only"
 	CodeBuiltInAPIReadOnly                Code = "built_in_api_read_only"
 	CodeOidcAccessDenied                  Code = "oidc_access_denied"
@@ -64,6 +65,7 @@ const (
 	CodeUIConfigDisabled                  Code = "ui_config_disabled"
 	CodeOneTimeAccessDisabled             Code = "one_time_access_disabled"
 	CodeDeviceLoginDenied                 Code = "device_login_denied"
+	CodeDeviceLoginDisabled               Code = "device_login_disabled"
 	CodeNoAPIKeyProvided                  Code = "no_api_key_provided"
 	CodeInvalidAPIKeyExpiration           Code = "invalid_api_key_expiration"
 	CodeInvalidAPIKeyScope                Code = "invalid_api_key_scope"
@@ -73,8 +75,10 @@ const (
 	CodeOidcDeviceCodeExpired             Code = "oidc_device_code_expired"
 	CodeOidcInvalidDeviceCode             Code = "oidc_invalid_device_code"
 	CodeOpenSignupDisabled                Code = "open_signup_disabled"
+	CodeSignupDisabled                    Code = "signup_disabled"
 	CodeClientIDAlreadyExists             Code = "client_id_already_exists"
 	CodeUserEmailNotSet                   Code = "user_email_not_set"
+	CodeEmailDisabled                     Code = "email_disabled"
 	CodeImageNotFound                     Code = "image_not_found"
 	CodeLogoDownloadFailed                Code = "logo_download_failed"
 	CodeLogoTypeNotSupported              Code = "logo_type_not_supported"
@@ -84,6 +88,7 @@ const (
 	CodeOidcPARRequired                   Code = "oidc_par_required"
 	CodeDocsUnavailable                   Code = "docs_unavailable"
 	CodeOidcClientDisabled                Code = "oidc_client_disabled"
+	CodeShuttingDown                      Code = "shutting_down"
 )
 
 // FieldError describes one safe, client-actionable validation failure

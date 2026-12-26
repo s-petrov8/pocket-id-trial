@@ -98,10 +98,17 @@ func (m *Module) DescribePermissions(ctx context.Context, audience string, keys 
 		if permission.Description != nil {
 			description = *permission.Description
 		}
-		infos[i] = dto.ScopeInfoDto{Key: permission.Key, Name: permission.Name, Description: description, BuiltIn: permission.APIID == BuiltInAPIID}
+		infos[i] = dto.ScopeInfoDto{Key: permission.Key, Name: permission.Name, Description: description, Icon: permission.Icon, BuiltIn: permission.APIID == BuiltInAPIID}
 	}
 
 	return infos, nil
+}
+
+// APIName implements the OIDC module's APIAccessProvider interface
+func (m *Module) APIName(ctx context.Context, audience string) (string, error) {
+	var name string
+	err := m.service.db.WithContext(ctx).Model(&API{}).Select("name").Where("audience = ?", audience).Scan(&name).Error
+	return name, err
 }
 
 // RegisterRoutes mounts the admin CRUD endpoints

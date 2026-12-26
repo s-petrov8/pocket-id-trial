@@ -1,8 +1,10 @@
 import test, { expect } from '@playwright/test';
 import { emailVerificationTokens, users } from '../data';
-import authUtil from '../utils/auth.util';
+import { setAppConfigValues } from '../utils/app-config.util';
+import authUtil, { signedOutState } from '../utils/auth.util';
 import { cleanupBackend } from '../utils/cleanup.util';
 import passkeyUtil from '../utils/passkey.util';
+import { lastEmailTo, test as smtpTest } from '../utils/smtp.util';
 import { saveUnsavedChanges, unsavedChangesBar } from '../utils/unsaved-changes.util';
 
 test.beforeEach(async () => await cleanupBackend());
@@ -146,6 +148,64 @@ test('Change Locale', async ({ page }) => {
 	await expect(username).toHaveAttribute('aria-invalid', 'true');
 });
 
+smtpTest(
+	'Turning off login codes by email sends a notice instead of a code',
+	async ({ browser, baseURL, page, smtp }) => {
+		await setAppConfigValues(page.request, {
+			...smtp.config,
+			emailOneTimeAccessAsUnauthenticatedEnabled: 'true'
+		});
+		await page.goto('/settings/account#preferences');
+
+		const loginCodes = page.getByRole('switch', { name: 'Login codes by email' });
+		await expect(loginCodes).toBeChecked();
+		await Promise.all([
+			page.waitForResponse(
+				(r) => r.url().endsWith('/api/users/me/preferences') && r.request().method() === 'PATCH'
+			),
+			loginCodes.click()
+		]);
+		await page.reload();
+		await expect(loginCodes).not.toBeChecked();
+
+		// Both requests look the same to the person asking, but only the user who still allows login codes gets one
+		const signedOut = await browser.newContext({ baseURL, storageState: signedOutState });
+		const signedOutPage = await signedOut.newPage();
+		for (const user of [users.tim, users.craig]) {
+			await signedOutPage.goto('/login/alternative/email');
+			await signedOutPage.getByRole('textbox').fill(user.email);
+			await signedOutPage.locator('button[type="submit"]').click();
+			await signedOutPage.waitForURL('/login/alternative/code');
+		}
+		await signedOut.close();
+
+		await expect.poll(() => smtp.emails.length).toBe(2);
+		expect(lastEmailTo(smtp, users.craig.email).subject).toMatch(/login code$/);
+		expect(lastEmailTo(smtp, users.tim.email).subject).toMatch(/^Login code requested/);
+		expect(lastEmailTo(smtp, users.tim.email).body).not.toMatch(/\/lc\//);
+	}
+);
+
+smtpTest('Sign-in notifications follow the user’s choice', async ({ browser, page, smtp }) => {
+	await setAppConfigValues(page.request, smtp.config);
+	await page.goto('/settings/account#preferences');
+
+	// A sign-in from the same address and browser isn't new, so only notifying on every sign-in sends an email for it
+	await page.getByLabel('Sign-in notifications').click();
+	await Promise.all([
+		page.waitForResponse(
+			(r) => r.url().endsWith('/api/users/me/preferences') && r.request().method() === 'PATCH'
+		),
+		page.getByRole('option', { name: 'Every sign-in' }).click()
+	]);
+
+	const { context } = await authUtil.signInElsewhere(browser, 'tim');
+	await context.close();
+	await expect.poll(() => smtp.emails.length).toBe(1);
+	const email = lastEmailTo(smtp, users.tim.email);
+	expect(email.subject).toBe('New sign-in to your Pocket ID account');
+});
+
 test('Add passkey to an account', async ({ page }) => {
 	await page.goto('/settings/account#passkeys');
 
@@ -160,7 +220,7 @@ test('Add passkey to an account', async ({ page }) => {
 });
 
 test('Adding a device passkey fails when only security keys are allowed', async ({ page }) => {
-	await page.goto('/settings/admin/application-configuration/passkeys');
+	await page.goto('/settings/admin/application-configuration/signin');
 	await page.getByLabel('Allowed authenticator type').click();
 	await page.getByRole('option', { name: /^Security keys only/ }).click();
 	await saveUnsavedChanges(page);

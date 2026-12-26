@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -41,19 +42,21 @@ const (
 	DbProviderSqlite        DbProvider = "sqlite"
 	DbProviderPostgres      DbProvider = "postgres"
 	MaxMindGeoLiteCityUrl   string     = "https://download.maxmind.com/app/geoip_download?edition_id=GeoLite2-City&license_key=%s&suffix=tar.gz"
-	defaultSqliteConnString string     = "data/pocket-id.db"
+	defaultSqliteConnString string     = "data"
 	defaultFsUploadPath     string     = "data/uploads"
 	AppUrl                  string     = "http://localhost:1411"
 
-	// URLDisabled is the ICON_LIBRARY_URL or FIDO_MDS_URL value that keeps Pocket ID from ever contacting that source
+	// URLDisabled is the ICON_LIBRARY_URL, FIDO_MDS_URL or FIDO_CMDS_URL value that keeps Pocket ID from ever contacting that source
 	URLDisabled string = "disabled"
 	// DefaultIconLibraryURL serves the selfh.st icon collection through jsDelivr
 	DefaultIconLibraryURL string = "https://cdn.jsdelivr.net/gh/selfhst/icons@main"
 	// DefaultFidoMetadataURL is the FIDO Alliance Metadata Service that passkey attestations are verified against
 	DefaultFidoMetadataURL string = "https://mds.fidoalliance.org"
+	// DefaultFidoConvenienceMetadataURL is the FIDO Alliance Convenience Metadata Service that the names and icons of passkey authenticators come from
+	DefaultFidoConvenienceMetadataURL string = "https://c-mds.fidoalliance.org/"
 
-	// FrancisHostEmbedded is the FRANCIS_HOST value that keeps the Francis actor runtime embedded in the Pocket ID process
-	FrancisHostEmbedded string = "embedded"
+	// FrancisRuntimeEmbedded is the FRANCIS_RUNTIME_ADDRESS value that keeps the Francis actor runtime embedded in the Pocket ID process
+	FrancisRuntimeEmbedded string = "embedded"
 	// francisHostPSKMinLength is the min length for the host bootstrap pre-shared key for Francis
 	francisHostPSKMinLength int = 16
 )
@@ -80,6 +83,11 @@ type EnvConfigSchema struct {
 	// AllowedFrameAncestors lists the origins that may embed Pocket ID in an iframe and sign in with a passkey there
 	// Signing in only sticks when they are on the same site as Pocket ID, because its cookies are SameSite=Lax
 	AllowedFrameAncestors FrameAncestorsConfig `env:"ALLOWED_FRAME_ANCESTORS"`
+
+	// CachePath is the folder of the files Pocket ID can download or render again, like the GeoLite database and the default profile pictures
+	// It should preferably be local to each replica
+	// Files in this folder do not need to be placed on persistent storage
+	CachePath string `env:"CACHE_PATH"`
 
 	FileBackend                     string `env:"FILE_BACKEND" options:"toLower"`
 	UploadPath                      string `env:"UPLOAD_PATH"`
@@ -124,33 +132,36 @@ type EnvConfigSchema struct {
 	// Setting it to "disabled" turns the icon library off, so Pocket ID never contacts it
 	IconLibraryURL string `env:"ICON_LIBRARY_URL" options:"trimTrailingSlash"`
 
-	// FidoMetadataURL is where the FIDO metadata for passkey attestation is downloaded from and refreshed
-	// Setting it to "disabled" never downloads it, so the blob has to be placed at data/fido-mds.jwt by hand, e.g. on air-gapped installs
+	// FidoMetadataURL is where the FIDO metadata for passkey attestation is downloaded from and refreshed, once for all replicas and only while attestation is required
+	// Setting it to "disabled" never downloads it, so the blob has to be placed at fido/mds.jwt in the file storage by hand, e.g. on air-gapped installs
 	FidoMetadataURL string `env:"FIDO_MDS_URL"`
 
-	ActorsPort string `env:"ACTORS_PORT"`
-	ActorsHost string `env:"ACTORS_HOST" options:"toLower"`
+	// FidoConvenienceMetadataURL is where the names and icons of passkey authenticators are downloaded from and refreshed weekly, once for all replicas
+	// Setting it to "disabled" never downloads them, so passkeys get generic names and no icons unless the blob is placed at fido/c-mds.json in the file storage by hand
+	FidoConvenienceMetadataURL string `env:"FIDO_CMDS_URL"`
 
-	// FrancisHost selects where the Francis actor runtime lives
+	// ClusterAddress and ClusterPort are where this replica listens for the other replicas, which also reach it at that address
+	ClusterPort    string `env:"CLUSTER_PORT"`
+	ClusterAddress string `env:"CLUSTER_ADDRESS" options:"toLower"`
+
+	// FrancisRuntimeAddress selects where the Francis actor runtime lives
 	// When set to "embedded" (the default), Pocket ID runs the runtime inside its own process
 	// Any other value is the address (or a comma-separated list of addresses) of a standalone Francis runtime to connect to
-	FrancisHost string `env:"EXPERIMENTAL_FRANCIS_HOST" options:"toLower"`
+	FrancisRuntimeAddress string `env:"FRANCIS_RUNTIME_ADDRESS" options:"toLower"`
 	// FrancisHostPSK is the pre-shared key Pocket ID presents to a standalone Francis runtime when joining the cluster
 	// It must match the "bootstrap.hostPSK" value in the runtime's own configuration
-	// One and only one of FrancisHostPSK and FrancisHostJWTFile must be set when FrancisHost is pointing at a standalone runtime
-	FrancisHostPSK []byte `env:"EXPERIMENTAL_FRANCIS_HOST_PSK" options:"file"`
+	// One and only one of FrancisHostPSK and FrancisHostJWTFile must be set when FrancisRuntimeAddress is pointing at a standalone runtime
+	FrancisHostPSK []byte `env:"FRANCIS_HOST_PSK" options:"file"`
 	// FrancisHostJWTFile is the path to a file holding the bearer token Pocket ID presents to a standalone Francis runtime
-	// One and only one of FrancisHostPSK and FrancisHostJWTFile must be set when FrancisHost is pointing at a standalone runtime
+	// One and only one of FrancisHostPSK and FrancisHostJWTFile must be set when FrancisRuntimeAddress is pointing at a standalone runtime
 	// Note: Unlike the other "_FILE" variables this one keeps the path rather than the contents: the file is re-read on every connection to the runtime, so a rotated token (such as a Kubernetes projected service account token) is picked up without restarting Pocket ID
-	FrancisHostJWTFile string `env:"EXPERIMENTAL_FRANCIS_HOST_JWT_FILE"`
+	FrancisHostJWTFile string `env:"FRANCIS_HOST_JWT_FILE"`
 	// FrancisCA is the PEM-encoded cluster CA of a standalone Francis runtime, which Pocket ID pins before its first connection
 	// Leaving it empty makes Pocket ID trust the certificate the runtime presents on the first connection, which is vulnerable to an attacker intercepting that connection
-	FrancisCA []byte `env:"EXPERIMENTAL_FRANCIS_CA" options:"file"`
+	FrancisCA []byte `env:"FRANCIS_CA" options:"file"`
 
 	// HAEnabled turns on high-availability mode, allowing more than one replica of Pocket ID to run against the same database at once
-	// It is intentionally not bound to an environment variable while HA support is still being completed
-	// TODO: Add env var when HA mode is ready
-	HAEnabled bool
+	HAEnabled bool `env:"HA_ENABLED"`
 
 	LogLevel string `env:"LOG_LEVEL" options:"toLower"`
 	LogJSON  bool   `env:"LOG_JSON"`
@@ -165,8 +176,8 @@ type EnvConfigSchema struct {
 
 	/*** Internal properties ***/
 
-	// francisAddresses contains the runtime addresses parsed out of FrancisHost, and is empty when the actor runtime is embedded
-	// It is automatically derived from FrancisHost
+	// francisAddresses contains the runtime addresses parsed out of FrancisRuntimeAddress, and is empty when the actor runtime is embedded
+	// It is automatically derived from FrancisRuntimeAddress
 	francisAddresses []string
 }
 
@@ -182,22 +193,23 @@ func init() {
 
 func defaultConfig() EnvConfigSchema {
 	return EnvConfigSchema{
-		AppEnv:                    AppEnvProduction,
-		LogLevel:                  "info",
-		DbProvider:                "sqlite",
-		FileBackend:               "filesystem",
-		AuditLogRetentionDays:     90,
-		AllowInsecureCallbackURLs: true, // TODO: Default to false in major v3
-		AppURL:                    AppUrl,
-		Port:                      "1411",
-		Host:                      "0.0.0.0",
-		ActorsPort:                "1414",
-		ActorsHost:                "0.0.0.0",
-		FrancisHost:               FrancisHostEmbedded,
-		GeoLiteDBPath:             "data/GeoLite2-City.mmdb",
-		GeoLiteDBUrl:              MaxMindGeoLiteCityUrl,
-		IconLibraryURL:            DefaultIconLibraryURL,
-		FidoMetadataURL:           DefaultFidoMetadataURL,
+		AppEnv:                     AppEnvProduction,
+		LogLevel:                   "info",
+		DbProvider:                 "sqlite",
+		FileBackend:                "filesystem",
+		CachePath:                  "cache",
+		AuditLogRetentionDays:      90,
+		AllowInsecureCallbackURLs:  true, // TODO: Default to false in major v3
+		AppURL:                     AppUrl,
+		Port:                       "1411",
+		Host:                       "0.0.0.0",
+		ClusterPort:                "1414",
+		ClusterAddress:             "0.0.0.0",
+		FrancisRuntimeAddress:      FrancisRuntimeEmbedded,
+		GeoLiteDBUrl:               MaxMindGeoLiteCityUrl,
+		IconLibraryURL:             DefaultIconLibraryURL,
+		FidoMetadataURL:            DefaultFidoMetadataURL,
+		FidoConvenienceMetadataURL: DefaultFidoConvenienceMetadataURL,
 		// These targets usually run next to Pocket ID on the same Docker network, cluster or LAN
 		OutboundAllowedHostsSCIM:              "private,loopback",
 		OutboundAllowedHostsBackchannelLogout: "private,loopback",
@@ -260,7 +272,15 @@ func ValidateEnvConfig(config *EnvConfigSchema) error {
 	}
 
 	// Prepare the DB config
-	prepareDbConfig(config)
+	err = prepareDbConfig(config)
+	if err != nil {
+		return err
+	}
+
+	// Replicas can only share a database server, not a SQLite file on their local disks
+	if config.HAEnabled && config.DbProvider != DbProviderPostgres {
+		return errors.New("high-availability mode requires a PostgreSQL database")
+	}
 
 	// Resolve where the Francis actor runtime lives, which decides whether Pocket ID starts an embedded one
 	err = prepareFrancisConfig(config)
@@ -268,10 +288,9 @@ func ValidateEnvConfig(config *EnvConfigSchema) error {
 		return err
 	}
 
-	// Show a warning if using a standalone Francis runtime as it's currently experimental and meant for development only
-	// TODO: Remove when HA mode is ready
-	if !config.HasEmbeddedFrancisRuntime() {
-		slog.Warn("🚨🚨🚨 CONNECTING TO A STANDALONE FRANCIS RUNTIME IS EXPERIMENTAL AND MEANT FOR DEVELOPMENT ONLY 🚨🚨🚨")
+	err = resolveClusterAddress(config)
+	if err != nil {
+		return err
 	}
 
 	// Validate other required options
@@ -285,12 +304,22 @@ func ValidateEnvConfig(config *EnvConfigSchema) error {
 		return err
 	}
 
+	// The GeoLite database can be downloaded again, so it belongs in the cache folder unless a path is set
+	if config.GeoLiteDBPath == "" {
+		config.GeoLiteDBPath = filepath.Join(config.CachePath, "GeoLite2-City.mmdb")
+	}
+
 	err = validateURLOrDisabled("ICON_LIBRARY_URL", &config.IconLibraryURL, DefaultIconLibraryURL)
 	if err != nil {
 		return err
 	}
 
 	err = validateURLOrDisabled("FIDO_MDS_URL", &config.FidoMetadataURL, DefaultFidoMetadataURL)
+	if err != nil {
+		return err
+	}
+
+	err = validateURLOrDisabled("FIDO_CMDS_URL", &config.FidoConvenienceMetadataURL, DefaultFidoConvenienceMetadataURL)
 	if err != nil {
 		return err
 	}
@@ -308,25 +337,57 @@ func ValidateEnvConfig(config *EnvConfigSchema) error {
 	return nil
 }
 
-func prepareDbConfig(config *EnvConfigSchema) {
+// prepareDbConfig picks the database provider from the connection string, which for SQLite names the folder of the database files
+func prepareDbConfig(config *EnvConfigSchema) error {
 	switch {
 	case config.DbConnectionString == "":
 		config.DbProvider = DbProviderSqlite
 		config.DbConnectionString = defaultSqliteConnString
 	case strings.HasPrefix(config.DbConnectionString, "postgres://") || strings.HasPrefix(config.DbConnectionString, "postgresql://"):
 		config.DbProvider = DbProviderPostgres
+		return nil
 	default:
 		config.DbProvider = DbProviderSqlite
 	}
+
+	// Before v3 the value named the database file, which would otherwise quietly start an empty installation in a folder of that name
+	dir := config.SqliteFolder()
+	info, err := os.Stat(dir)
+	isFile := err == nil && info.Mode().IsRegular()
+	switch strings.ToLower(filepath.Ext(dir)) {
+	case ".db", ".sqlite", ".sqlite3":
+		isFile = true
+	}
+	if isFile {
+		return fmt.Errorf("DB_CONNECTION_STRING must be the folder of the SQLite databases instead of a database file: set it to '%s' and make sure the database file in it is named pocket-id.db", filepath.Dir(dir))
+	}
+	return nil
 }
 
-// prepareFrancisConfig resolves FRANCIS_HOST into the list of standalone runtime addresses Pocket ID connects to
+// SqliteFolder returns the folder of the SQLite database files, which DB_CONNECTION_STRING names along with optional query parameters
+func (c *EnvConfigSchema) SqliteFolder() string {
+	dir, _, _ := strings.Cut(strings.TrimPrefix(c.DbConnectionString, "file:"), "?")
+	return dir
+}
+
+// SqliteConnString returns the connection string of one SQLite database file in the folder DB_CONNECTION_STRING names, with the query parameters set there
+// Pocket ID keeps its data in pocket-id.db and the embedded Francis runtime in francis.db, so neither blocks the other's writes
+func (c *EnvConfigSchema) SqliteConnString(file string) string {
+	_, query, _ := strings.Cut(c.DbConnectionString, "?")
+	connString := "file:" + filepath.Join(c.SqliteFolder(), file)
+	if query != "" {
+		connString += "?" + query
+	}
+	return connString
+}
+
+// prepareFrancisConfig resolves FRANCIS_RUNTIME_ADDRESS into the list of standalone runtime addresses Pocket ID connects to
 // An empty value or the "embedded" constant keeps the actor runtime inside the Pocket ID process, and leaves the address list empty
 func prepareFrancisConfig(config *EnvConfigSchema) error {
 	config.francisAddresses = nil
 
-	value := strings.TrimSpace(config.FrancisHost)
-	if value == "" || value == FrancisHostEmbedded {
+	value := strings.TrimSpace(config.FrancisRuntimeAddress)
+	if value == "" || value == FrancisRuntimeEmbedded {
 		return nil
 	}
 
@@ -342,14 +403,14 @@ func prepareFrancisConfig(config *EnvConfigSchema) error {
 
 		_, port, err := net.SplitHostPort(address)
 		if err != nil || port == "" {
-			return fmt.Errorf("invalid address '%s' in FRANCIS_HOST: addresses must be in the 'host:port' format", address)
+			return fmt.Errorf("invalid address '%s' in FRANCIS_RUNTIME_ADDRESS: addresses must be in the 'host:port' format", address)
 		}
 
 		addresses = append(addresses, address)
 	}
 
 	if len(addresses) == 0 {
-		return errors.New("FRANCIS_HOST does not contain any address")
+		return errors.New("FRANCIS_RUNTIME_ADDRESS does not contain any address")
 	}
 
 	// Credentials have to match the runtime's byte-for-byte, and reading one from a file (including a container secret) usually leaves a trailing newline behind, so surrounding whitespace is never meaningful here
@@ -363,6 +424,70 @@ func prepareFrancisConfig(config *EnvConfigSchema) error {
 	config.francisAddresses = addresses
 
 	return nil
+}
+
+// interfaceAddrs lists the IP addresses of this machine, and is replaced in tests
+var interfaceAddrs = net.InterfaceAddrs
+
+// resolveClusterAddress replaces the wildcard default of CLUSTER_ADDRESS with an address the hosts of the cluster can dial, since Francis advertises it to them and rejects the wildcard
+// Every replica would otherwise register the same wildcard or loopback address, which the cluster only admits once
+func resolveClusterAddress(config *EnvConfigSchema) error {
+	// ParseIP returns nil for a hostname, which is neither loopback nor unspecified
+	ip := net.ParseIP(config.ClusterAddress)
+
+	// A replica that runs alone is the only host its cluster admits, so nothing ever dials it and it can listen on loopback only
+	if !config.HAEnabled && config.HasEmbeddedFrancisRuntime() {
+		if config.ClusterAddress == "" || ip.IsUnspecified() {
+			config.ClusterAddress = "127.0.0.1"
+			if ip != nil && ip.To4() == nil {
+				config.ClusterAddress = "::1"
+			}
+		}
+		return nil
+	}
+
+	// A loopback address can only have been set on purpose, and no other host can reach it
+	if config.ClusterAddress == "localhost" || ip.IsLoopback() {
+		return fmt.Errorf("CLUSTER_ADDRESS must be an address the other replicas can reach this one at when HA_ENABLED is true or FRANCIS_RUNTIME_ADDRESS points to a standalone runtime, but it is the loopback address '%s'", config.ClusterAddress)
+	}
+
+	// Keep a configured hostname or IP, and detect one only in place of the wildcard default
+	if config.ClusterAddress != "" && !ip.IsUnspecified() {
+		return nil
+	}
+
+	// A pod or container usually has a single IP, which is the one the other replicas reach it at
+	addrs, err := interfaceAddrs()
+	if err != nil {
+		return fmt.Errorf("failed to list the network addresses to detect CLUSTER_ADDRESS: %w", err)
+	}
+	var ipv4, ipv6 []string
+	for _, addr := range addrs {
+		ipNet, ok := addr.(*net.IPNet)
+		if !ok || !ipNet.IP.IsGlobalUnicast() {
+			continue
+		}
+		if ipNet.IP.To4() != nil {
+			ipv4 = append(ipv4, ipNet.IP.String())
+		} else {
+			ipv6 = append(ipv6, ipNet.IP.String())
+		}
+	}
+
+	// Dual-stack pods have one address of each family, of which IPv4 is preferred
+	candidates := ipv4
+	if len(candidates) == 0 {
+		candidates = ipv6
+	}
+	switch len(candidates) {
+	case 1:
+		config.ClusterAddress = candidates[0]
+		return nil
+	case 0:
+		return errors.New("failed to detect the address the other replicas reach this one at: set CLUSTER_ADDRESS")
+	default:
+		return fmt.Errorf("failed to detect the address the other replicas reach this one at, as this machine has several (%s): set CLUSTER_ADDRESS to one of them", strings.Join(candidates, ", "))
+	}
 }
 
 // validateFrancisBootstrap checks the credential Pocket ID presents when joining a standalone Francis runtime
@@ -380,7 +505,7 @@ func validateFrancisBootstrap(config *EnvConfigSchema) error {
 	case 1:
 		// Exactly one method, which is what the runtime expects
 	case 0:
-		return errors.New("one of FRANCIS_HOST_PSK or FRANCIS_HOST_JWT_FILE is required when FRANCIS_HOST points to a standalone Francis runtime")
+		return errors.New("one of FRANCIS_HOST_PSK or FRANCIS_HOST_JWT_FILE is required when FRANCIS_RUNTIME_ADDRESS points to a standalone Francis runtime")
 	default:
 		return fmt.Errorf("only one host bootstrap method may be configured, but %s are both set", strings.Join(configured, " and "))
 	}
@@ -401,7 +526,7 @@ func validateFrancisBootstrap(config *EnvConfigSchema) error {
 	return nil
 }
 
-// HasEmbeddedFrancisRuntime returns true when Pocket ID runs the Francis actor runtime inside its own process, which is the case unless FRANCIS_HOST points to a standalone runtime
+// HasEmbeddedFrancisRuntime returns true when Pocket ID runs the Francis actor runtime inside its own process, which is the case unless FRANCIS_RUNTIME_ADDRESS points to a standalone runtime
 func (c *EnvConfigSchema) HasEmbeddedFrancisRuntime() bool {
 	return len(c.francisAddresses) == 0
 }
@@ -465,13 +590,17 @@ func validateFileBackend(config *EnvConfigSchema) error {
 	switch config.FileBackend {
 	case "s3", "database":
 		return nil
-	case "", "filesystem":
+	case "", "filesystem", "shared-filesystem":
+		// Every replica would keep the files uploaded to it on its own disk, unless the operator vouches that they all mount the same folder
+		if config.HAEnabled && config.FileBackend != "shared-filesystem" {
+			return errors.New("FILE_BACKEND=filesystem can't be used with HA_ENABLED, because each replica stores uploads on its own disk; use 's3', 'database', or 'shared-filesystem' if every replica mounts the same UPLOAD_PATH, such as a ReadWriteMany volume")
+		}
 		if config.UploadPath == "" {
 			config.UploadPath = defaultFsUploadPath
 		}
 		return nil
 	default:
-		return errors.New("invalid FILE_BACKEND value. Must be 'filesystem', 'database', or 's3'")
+		return errors.New("invalid FILE_BACKEND value. Must be 'filesystem', 'shared-filesystem', 'database', or 's3'")
 	}
 }
 

@@ -184,6 +184,10 @@ func LdapUserGroupUpdate() *Error {
 	return New(CodeLdapUserGroupUpdate, http.StatusForbidden, "LDAP user groups can't be updated")
 }
 
+func ScimProviderDisabled() *Error {
+	return New(CodeScimProviderDisabled, http.StatusConflict, "SCIM provisioning is not enabled")
+}
+
 func BuiltInClaimMappingPolicyReadOnly(message string) *Error {
 	return New(CodeBuiltInClaimMappingPolicyReadOnly, http.StatusForbidden, message)
 }
@@ -203,6 +207,10 @@ func OidcInteractionNotFound() *Error {
 
 func OidcClientIDNotMatching() *Error {
 	return New(CodeOidcClientIDNotMatching, http.StatusBadRequest, "Client ID in request doesn't match client ID in token")
+}
+
+func ShuttingDown() *Error {
+	return New(CodeShuttingDown, http.StatusServiceUnavailable, "Pocket ID is shutting down")
 }
 
 func UIConfigDisabled() *Error {
@@ -227,6 +235,10 @@ func DeviceLoginRequestInvalidOrExpired() *Error {
 
 func DeviceLoginDenied() *Error {
 	return New(CodeDeviceLoginDenied, http.StatusForbidden, "Device login request was denied")
+}
+
+func DeviceLoginDisabled() *Error {
+	return New(CodeDeviceLoginDisabled, http.StatusForbidden, "Sign-in with another device is disabled")
 }
 
 func InvalidAPIKey() *Error {
@@ -301,12 +313,20 @@ func OpenSignupDisabled() *Error {
 	return New(CodeOpenSignupDisabled, http.StatusForbidden, "Open user signup is not enabled")
 }
 
+func SignupDisabled() *Error {
+	return New(CodeSignupDisabled, http.StatusForbidden, "User signup is disabled")
+}
+
 func ClientIDAlreadyExists() *Error {
 	return New(CodeClientIDAlreadyExists, http.StatusConflict, "Client ID is already in use")
 }
 
 func UserEmailNotSet() *Error {
 	return New(CodeUserEmailNotSet, http.StatusConflict, "The user does not have an email address set")
+}
+
+func EmailDisabled() *Error {
+	return New(CodeEmailDisabled, http.StatusConflict, "Emails are turned off")
 }
 
 func ImageNotFound() *Error {

@@ -15,6 +15,7 @@
 	import type { ListRequestOptions, Paginated } from '#lib/types/list-request.type.ts';
 	import { translateAuditLogEvent } from '#lib/utils/audit-log-translator.ts';
 	import { cachedProfilePicture } from '#lib/utils/cached-asset-util.ts';
+	import { latestRequest } from '#lib/utils/latest-request-util.ts';
 	import { cn } from '@pocket-id/ui/utils';
 	import ChevronDownIcon from '~icons/solar/alt-arrow-down-linear';
 	import CodeSquareIcon from '~icons/solar/code-square-bold-duotone';
@@ -62,18 +63,23 @@
 		});
 	});
 
-	async function refresh() {
+	const latestRefresh = latestRequest();
+
+	function refresh() {
 		isRefreshing = true;
-		try {
-			logs = isAdmin
-				? await auditLogService.listAllLogs(
-						{ ...requestOptions, filters: wrapFilters(filters) },
-						dateRange
-					)
-				: await auditLogService.list(requestOptions, dateRange);
-		} finally {
-			isRefreshing = false;
-		}
+		return latestRefresh(async (signal) => {
+			try {
+				logs = isAdmin
+					? await auditLogService.listAllLogs(
+							{ ...requestOptions, filters: wrapFilters(filters) },
+							dateRange,
+							signal
+						)
+					: await auditLogService.list(requestOptions, dateRange, signal);
+			} finally {
+				if (!signal.aborted) isRefreshing = false;
+			}
+		});
 	}
 
 	function wrapFilters(filters?: AuditLogFilter) {
@@ -266,7 +272,7 @@
 					aria-hidden="true"
 				>
 					<Skeleton class="h-3.5 w-1/3" />
-					<Skeleton class="ml-auto h-3.5 w-12" />
+					<Skeleton class="ms-auto h-3.5 w-12" />
 				</div>
 			{/each}
 		{/if}
@@ -414,7 +420,7 @@
 						{#if open}
 							<div
 								id={`audit-detail-${log.id}`}
-								class="transition-motion px-4 pt-2 pb-5 duration-(--dur-base) starting:-translate-y-1 starting:opacity-0"
+								class="transition-motion px-4 pt-2 pb-5 duration-(--dur-base) starting:[translate:0_-0.25rem] starting:opacity-0"
 							>
 								<dl class="grid gap-x-6 gap-y-4 sm:grid-cols-2">
 									<div class="flex min-w-0 flex-col gap-0.5">
@@ -477,7 +483,7 @@
 									</summary>
 									<div class="bg-surface-sunken relative mt-2 rounded-md border p-4">
 										<pre
-											class="text-mono-s font-mono wrap-anywhere whitespace-pre-wrap max-sm:pt-10 sm:pr-28">{JSON.stringify(
+											class="text-mono-s font-mono wrap-anywhere whitespace-pre-wrap max-sm:pt-10 sm:pe-28">{JSON.stringify(
 												log,
 												null,
 												2
@@ -486,7 +492,7 @@
 											labeled
 											value={JSON.stringify(log, null, 2)}
 											label={m.copy_json()}
-											class="absolute top-3 right-3"
+											class="absolute end-3 top-3"
 										/>
 									</div>
 								</details>
@@ -524,7 +530,10 @@
 
 {#snippet userAvatar(id: string, name: string)}
 	<Avatar.Root class="size-5 shrink-0">
-		<Avatar.Image src={cachedProfilePicture.getUrl(id)} alt="" />
+		<!-- A deleted user has no ID left to load a picture for, so only the monogram shows -->
+		{#if id}
+			<Avatar.Image src={cachedProfilePicture.getUrl(id)} alt="" />
+		{/if}
 		<Avatar.Fallback>{name[0]?.toUpperCase()}</Avatar.Fallback>
 	</Avatar.Root>
 {/snippet}
